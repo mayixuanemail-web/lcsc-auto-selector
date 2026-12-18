@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.browser_data/
 config/local.json
 config/cookies.*
 *.cookie
@@ -26,15 +27,6 @@ env/
 dist/
 build/
 *.egg-info/
-
-# Node.js / TypeScript / Extension
-node_modules/
-npm-debug.log*
-yarn-debug.log*
-pnpm-debug.log*
-.next/
-out/
-coverage/
 
 # Logs & Temp
 logs/
