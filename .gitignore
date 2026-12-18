@@ -1,0 +1,43 @@
+# 敏感凭证与本地配置（防止误提交账号与登录态）
+.env
+.env.*
+!.env.example
+config/local.json
+config/cookies.*
+*.cookie
+*.session
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Node.js / TypeScript / Extension
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.next/
+out/
+coverage/
+
+# Logs & Temp
+logs/
+*.log
+tmp/
+temp/

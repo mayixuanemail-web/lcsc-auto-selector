@@ -1,0 +1,17 @@
+{
+  "search_preferences": {
+    "in_stock_only": true,
+    "prefer_sample_coupon_brands": true,
+    "preferred_warehouses": ["广东仓", "江苏仓"],
+    "excluded_brands": []
+  },
+  "coupon_strategy": {
+    "auto_claim_coupons": true,
+    "allow_quantity_bump_for_threshold": true,
+    "max_budget_overflow_ratio": 0.25,
+    "compare_against_no_coupon_lowest_price": true
+  },
+  "cart_behavior": {
+    "require_confirmation_before_add": true
+  }
+}
