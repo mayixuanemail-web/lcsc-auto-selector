@@ -67,6 +67,7 @@ class LCSCSettings(BaseSettings):
     mcp_host: str = Field(default="127.0.0.1")
     mcp_port: int = Field(default=8765, ge=1, le=65535)
     mcp_auth_token: str = Field(default="")
+    mcp_public_url: str = Field(default="")
     mcp_allowed_hosts: str = Field(default="")
 
     @property

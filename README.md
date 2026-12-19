@@ -80,8 +80,8 @@ ruff check src tests
 # 5. 启动 MCP Server（默认 stdio 模式）
 lcsc-mcp
 
-# 6. 或启动在线 HTTP/SSE 双协议 MCP Server（同时暴露 /mcp、/sse 与 /health，支持 Bearer / X-API-Key / ?token= 鉴权）
-lcsc-mcp --transport http --host 0.0.0.0 --port 8765 --token "your-strong-random-token"
+# 6. 或启动在线 HTTP/SSE 双协议 MCP Server（传入 --public-url 后自动启用标准 MCP OAuth 2.1 + PKCE + DCR，适配 Gemini/Claude）
+lcsc-mcp --transport http --host 127.0.0.1 --port 8765 --public-url "https://lcsc-mcp.example.com" --token "your-strong-random-token"
 ```
 
 ### MCP 客户端配置示例

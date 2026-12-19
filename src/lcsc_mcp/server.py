@@ -7,12 +7,23 @@ import hmac
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 import uvicorn
+from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
+from mcp.server.auth.provider import ProviderTokenVerifier
+from mcp.server.auth.routes import cors_middleware
+from mcp.server.auth.settings import (
+    AuthSettings,
+    ClientRegistrationOptions,
+    RevocationOptions,
+)
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.auth import ProtectedResourceMetadata
+from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -21,6 +32,7 @@ from starlette.routing import Route
 from lcsc_mcp.client import LCSCClient
 from lcsc_mcp.config import LCSCSettings
 from lcsc_mcp.models import ComponentCandidate
+from lcsc_mcp.oauth import PersonalOAuthProvider, create_consent_routes
 from lcsc_mcp.optimizer import build_multi_brand_portfolio, rank_multi_brand_plans
 
 mcp = FastMCP(
@@ -355,11 +367,19 @@ class _BearerOrQueryTokenMiddleware:
 def create_http_app(
     *,
     auth_token: str = "",
+    public_url: str = "",
+    oauth_state_file: Path | None = None,
     allowed_hosts: list[str] | None = None,
     enable_streamable_http: bool = True,
     enable_sse: bool = True,
 ) -> Any:
-    """构建在线 HTTP MCP ASGI 应用（支持同时挂载 Streamable HTTP `/mcp` 与 SSE `/sse` 双协议及 Token 鉴权）。"""
+    """构建在线 HTTP MCP ASGI 应用（支持 Streamable HTTP `/mcp` 与 SSE `/sse` 双协议）。
+
+    鉴权模式：
+    - 当同时配置 `public_url` 与 `auth_token` 时，自动启用标准 **MCP OAuth 2.1 + PKCE + 动态客户端注册（DCR）**，
+      完整兼容 Gemini、Claude 等要求标准 OAuth 发现与授权码流程的客户端，同时仍兼容静态 Bearer Token；
+    - 当仅配置 `auth_token`（无 `public_url`）时，使用轻量 Bearer / X-API-Key / `?token=` 鉴权中间件。
+    """
     if allowed_hosts:
         mcp.settings.transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
@@ -368,21 +388,69 @@ def create_http_app(
             + [f"https://{h}" for h in allowed_hosts],
         )
     else:
-        # 在线监听 0.0.0.0 / 内网 / Tailscale IP 时由 Token 鉴权中间件保障安全，避免误拦合法 Host 头
+        # 在线监听或经反代暴露时由 OAuth/Token 鉴权保障安全，避免误拦合法外网域名 Host 头
         mcp.settings.transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=False,
         )
 
-    # 重置懒加载 session_manager 以确保应用最新的 transport_security 配置
+    clean_public_url = (public_url or "").strip().rstrip("/")
+    use_oauth = bool(clean_public_url and auth_token)
+    oauth_provider: PersonalOAuthProvider | None = None
+
+    if use_oauth:
+        issuer = AnyHttpUrl(clean_public_url)
+        res_path = mcp.settings.streamable_http_path if enable_streamable_http else mcp.settings.sse_path
+        resource_url = AnyHttpUrl(f"{clean_public_url}{res_path}")
+        state_path = (
+            oauth_state_file
+            if oauth_state_file is not None
+            else (client.browser_data_dir / "oauth_state.json")
+        )
+        oauth_provider = PersonalOAuthProvider(
+            admin_secret=auth_token,
+            issuer_url=str(issuer),
+            resource_server_url=str(resource_url),
+            state_file=state_path,
+        )
+        mcp._auth_server_provider = oauth_provider
+        mcp._token_verifier = ProviderTokenVerifier(oauth_provider)
+        mcp.settings.auth = AuthSettings(
+            issuer_url=issuer,
+            resource_server_url=resource_url,
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+            required_scopes=[],
+            validate_token_resource=True,
+        )
+    else:
+        mcp._auth_server_provider = None
+        mcp._token_verifier = None
+        mcp.settings.auth = None
+
+    # 重置懒加载 session_manager 以确保应用最新的 auth 与 transport_security 配置
     mcp._session_manager = None
 
     endpoints: dict[str, str] = {}
     routes: list[Any] = []
+    middleware: list[Any] = []
+    seen_route_keys: set[tuple[str, frozenset[str]]] = set()
     lifespan_fn = None
+
+    def _append_unique_routes(extra_routes: list[Any]) -> None:
+        for r in extra_routes:
+            rpath = getattr(r, "path", None)
+            rmethods = frozenset(getattr(r, "methods", None) or ())
+            if rpath is not None:
+                rkey = (rpath, rmethods)
+                if rkey in seen_route_keys:
+                    continue
+                seen_route_keys.add(rkey)
+            routes.append(r)
 
     if enable_streamable_http:
         stream_app = mcp.streamable_http_app()
-        routes.extend(stream_app.routes)
+        _append_unique_routes(list(stream_app.routes))
+        middleware = list(stream_app.user_middleware)
         endpoints["streamable_http"] = mcp.settings.streamable_http_path
 
         def _lifespan(_app: Any) -> Any:
@@ -392,22 +460,55 @@ def create_http_app(
 
     if enable_sse:
         sse_sub_app = mcp.sse_app()
-        routes.extend(sse_sub_app.routes)
+        _append_unique_routes(list(sse_sub_app.routes))
+        if not middleware:
+            middleware = list(sse_sub_app.user_middleware)
         endpoints["sse"] = mcp.settings.sse_path
 
-    async def _health(_request: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "status": "ok",
-                "service": "lcsc-auto-selector",
-                "auth_required": bool(auth_token),
-                "endpoints": endpoints,
-            }
+    if use_oauth and oauth_provider is not None:
+        _append_unique_routes(create_consent_routes(oauth_provider))
+        # 同时挂载根路径 /.well-known/oauth-protected-resource（RFC 9728 兼容回退），指向实际 MCP 资源地址
+        prm_meta = ProtectedResourceMetadata(
+            resource=AnyHttpUrl(oauth_provider.resource_server_url),
+            authorization_servers=[AnyHttpUrl(clean_public_url)],
+            resource_name="LCSC Auto Selector MCP",
         )
+        root_prm_route = Route(
+            "/.well-known/oauth-protected-resource",
+            endpoint=cors_middleware(
+                ProtectedResourceMetadataHandler(prm_meta).handle,
+                ["GET", "OPTIONS"],
+            ),
+            methods=["GET", "OPTIONS"],
+        )
+        _append_unique_routes([root_prm_route])
+
+    auth_mode = "oauth2.1" if use_oauth else ("bearer_token" if auth_token else "none")
+
+    async def _health(_request: Request) -> JSONResponse:
+        info: dict[str, Any] = {
+            "status": "ok",
+            "service": "lcsc-auto-selector",
+            "auth_required": bool(auth_token),
+            "auth_mode": auth_mode,
+            "endpoints": endpoints,
+        }
+        if use_oauth:
+            info["oauth_metadata"] = f"{clean_public_url}/.well-known/oauth-authorization-server"
+            info["protected_resource_metadata"] = (
+                f"{clean_public_url}/.well-known/oauth-protected-resource"
+                f"{mcp.settings.streamable_http_path if enable_streamable_http else mcp.settings.sse_path}"
+            )
+        return JSONResponse(info)
 
     routes.insert(0, Route("/health", endpoint=_health, methods=["GET"]))
-    app: Any = Starlette(debug=mcp.settings.debug, routes=routes, lifespan=lifespan_fn)
-    if auth_token:
+    app: Any = Starlette(
+        debug=mcp.settings.debug,
+        routes=routes,
+        middleware=middleware,
+        lifespan=lifespan_fn,
+    )
+    if auth_token and not use_oauth:
         app = _BearerOrQueryTokenMiddleware(app, token=auth_token)
     return app
 
@@ -416,7 +517,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = LCSCSettings()
     parser = argparse.ArgumentParser(
         prog="lcsc-mcp",
-        description="LCSC Auto Selector MCP Server（支持 stdio 与在线 HTTP/SSE 双协议）",
+        description="LCSC Auto Selector MCP Server（支持 stdio 与在线 HTTP/SSE + OAuth 2.1 双协议）",
     )
     parser.add_argument(
         "--transport",
@@ -438,7 +539,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--token",
         default=settings.mcp_auth_token,
-        help="HTTP 访问鉴权令牌（也可通过环境变量 LCSC_MCP_AUTH_TOKEN 配置）",
+        help="HTTP 访问鉴权密钥 / OAuth 授权确认密码（也可通过环境变量 LCSC_MCP_AUTH_TOKEN 配置）",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=settings.mcp_public_url,
+        help="公网访问根 URL（如 https://lcsc-mcp.mayx.top）；设置后自动启用标准 MCP OAuth 2.1（适配 Gemini）",
     )
     parser.add_argument(
         "--allow-unauthenticated",
@@ -460,6 +566,7 @@ def main(argv: list[str] | None = None) -> None:
 
     app = create_http_app(
         auth_token=token,
+        public_url=args.public_url,
         allowed_hosts=settings.mcp_allowed_host_list or None,
         enable_streamable_http=args.transport in ("http", "streamable-http"),
         enable_sse=args.transport in ("http", "sse"),

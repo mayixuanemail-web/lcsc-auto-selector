@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import re
+import secrets
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -129,3 +135,188 @@ def test_http_server_refuses_non_loopback_without_token() -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["--transport", "http", "--host", "0.0.0.0", "--port", "8765", "--token", ""])
     assert "安全拦截" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_oauth21_discovery_dcr_pkce_consent_refresh_and_mcp_call(tmp_path: Path) -> None:
+    """完整端到端测试 Gemini 所需的标准 MCP OAuth 2.1 + PKCE + DCR + 交互授权 + 令牌刷新流程。"""
+    port = _pick_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    admin_secret = "owner_secret_oauth_test_12345"
+    state_file = tmp_path / "oauth_state.json"
+
+    app = create_http_app(
+        auth_token=admin_secret,
+        public_url=base_url,
+        oauth_state_file=state_file,
+        enable_streamable_http=True,
+        enable_sse=True,
+    )
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as http:
+            for _ in range(40):
+                try:
+                    if (await http.get(f"{base_url}/health")).status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.05)
+
+            # 1. 未认证请求 /mcp 必须返回 401 并带标准 WWW-Authenticate resource_metadata
+            unauth = await http.post(f"{base_url}/mcp", json={})
+            assert unauth.status_code == 401
+            www_auth = unauth.headers.get("www-authenticate", "")
+            assert "resource_metadata=" in www_auth
+            assert "/.well-known/oauth-protected-resource/mcp" in www_auth
+
+            # 2. RFC 9728 受保护资源元数据（带 /mcp 路径与根路径回退均需可用）
+            prm = (await http.get(f"{base_url}/.well-known/oauth-protected-resource/mcp")).json()
+            assert prm["resource"] == f"{base_url}/mcp"
+            assert prm["authorization_servers"] == [f"{base_url}/"] or prm["authorization_servers"] == [base_url]
+            prm_root = (await http.get(f"{base_url}/.well-known/oauth-protected-resource")).json()
+            assert prm_root["resource"] == f"{base_url}/mcp"
+
+            # 3. RFC 8414 授权服务器元数据
+            asm = (await http.get(f"{base_url}/.well-known/oauth-authorization-server")).json()
+            assert asm["registration_endpoint"].endswith("/register")
+            assert asm["authorization_endpoint"].endswith("/authorize")
+            assert asm["token_endpoint"].endswith("/token")
+            assert "S256" in asm["code_challenge_methods_supported"]
+
+            # 4. RFC 7591 动态客户端注册（模拟 Gemini 注册）
+            reg_resp = await http.post(
+                f"{base_url}/register",
+                json={
+                    "client_name": "Gemini Test Client",
+                    "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+            assert reg_resp.status_code == 201
+            reg_data = reg_resp.json()
+            client_id = reg_data["client_id"]
+            client_secret = reg_data["client_secret"]
+            assert state_file.is_file()
+
+            # 5. 生成 S256 PKCE 参数并请求 /authorize -> 重定向至 /oauth/consent
+            code_verifier = secrets.token_urlsafe(48)
+            digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+            code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+            auth_resp = await http.get(
+                f"{base_url}/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": "https://gemini.google.com/oauth/callback",
+                    "code_challenge": code_challenge,
+                    "code_challenge_method": "S256",
+                    "state": "xyz_state_123",
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert auth_resp.status_code == 302
+            consent_url = auth_resp.headers["location"]
+            assert "/oauth/consent?request_id=" in consent_url
+
+            # 6. 打开授权确认页，提取 CSRF Token；先试错误密码（返回 403），再用正确密码批准（返回 302 带 code）
+            consent_page = await http.get(consent_url)
+            assert consent_page.status_code == 200
+            assert "Gemini Test Client" in consent_page.text
+            req_id = parse_qs(urlparse(consent_url).query)["request_id"][0]
+            csrf_m = re.search(r'name="csrf_token"\s+value="([^"]+)"', consent_page.text)
+            assert csrf_m is not None
+            csrf_token = csrf_m.group(1)
+
+            bad_approve = await http.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "request_id": req_id,
+                    "csrf_token": csrf_token,
+                    "action": "approve",
+                    "secret": "wrong_password",
+                },
+            )
+            assert bad_approve.status_code == 403
+
+            ok_approve = await http.post(
+                f"{base_url}/oauth/consent",
+                data={
+                    "request_id": req_id,
+                    "csrf_token": csrf_token,
+                    "action": "approve",
+                    "secret": admin_secret,
+                },
+            )
+            assert ok_approve.status_code == 302
+            cb_url = ok_approve.headers["location"]
+            cb_qs = parse_qs(urlparse(cb_url).query)
+            assert cb_qs["state"] == ["xyz_state_123"]
+            auth_code = cb_qs["code"][0]
+
+            # 7. 用授权码 + PKCE code_verifier 换取 OAuth Access Token 与 Refresh Token
+            tok_resp = await http.post(
+                f"{base_url}/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": "https://gemini.google.com/oauth/callback",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code_verifier": code_verifier,
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert tok_resp.status_code == 200
+            tok_data = tok_resp.json()
+            access_token = tok_data["access_token"]
+            refresh_token = tok_data["refresh_token"]
+            assert access_token.startswith("lcsc_at_")
+            assert refresh_token.startswith("lcsc_rt_")
+
+            # 8. 使用 OAuth Access Token 连接 Streamable HTTP /mcp 并列出工具
+            async with (
+                streamablehttp_client(
+                    f"{base_url}/mcp",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                ) as (read_s, write_s, _),
+                ClientSession(read_s, write_s) as session,
+            ):
+                await session.initialize()
+                tools = await session.list_tools()
+                assert "search_components" in {t.name for t in tools.tools}
+
+            # 9. 使用 Refresh Token 刷新换取新令牌
+            ref_resp = await http.post(
+                f"{base_url}/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+            )
+            assert ref_resp.status_code == 200
+            new_access = ref_resp.json()["access_token"]
+            assert new_access != access_token
+
+            # 10. 向后兼容：静态 LCSC_MCP_AUTH_TOKEN 依然可直接作为 Bearer Token 访问 /mcp
+            async with (
+                streamablehttp_client(
+                    f"{base_url}/mcp",
+                    headers={"Authorization": f"Bearer {admin_secret}"},
+                ) as (read_s2, write_s2, _),
+                ClientSession(read_s2, write_s2) as session2,
+            ):
+                await session2.initialize()
+                tools2 = await session2.list_tools()
+                assert len(tools2.tools) >= 9
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=5.0)
