@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import argparse
+import hmac
+import re
+from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import parse_qs
 
+import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from lcsc_mcp.client import LCSCClient
+from lcsc_mcp.config import LCSCSettings
 from lcsc_mcp.models import ComponentCandidate
 from lcsc_mcp.optimizer import build_multi_brand_portfolio, rank_multi_brand_plans
 
@@ -236,8 +249,222 @@ async def add_to_cart(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return await client.add_to_cart(items=items)
 
 
-def main() -> None:
-    mcp.run()
+_SSE_SESSION_ID_RE = re.compile(r"session_id=([a-zA-Z0-9_-]{8,128})")
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class _BearerOrQueryTokenMiddleware:
+    """纯 ASGI Token 鉴权中间件（不缓冲流式响应，兼容 Streamable HTTP 与 SSE）。
+
+    鉴权方式（满足其一即放行）：
+    - `Authorization: Bearer <token>`
+    - `X-API-Key: <token>`
+    - 查询参数 `?token=<token>`
+    - 对于 `/messages` POST 请求，若其 `session_id` 是此前已鉴权的 `/sse` 握手签发，则同样放行。
+    """
+
+    def __init__(self, app: Callable[..., Awaitable[Any]], token: str) -> None:
+        self.app = app
+        self.token = token
+        self._authorized_sse_sessions: deque[str] = deque(maxlen=2048)
+        self._authorized_sse_set: set[str] = set()
+
+    def _record_sse_session(self, sid: str) -> None:
+        if sid in self._authorized_sse_set:
+            return
+        if len(self._authorized_sse_sessions) == self._authorized_sse_sessions.maxlen:
+            evicted = self._authorized_sse_sessions.popleft()
+            self._authorized_sse_set.discard(evicted)
+        self._authorized_sse_sessions.append(sid)
+        self._authorized_sse_set.add(sid)
+
+    def _is_valid_token(self, provided: str | None) -> bool:
+        if not provided:
+            return False
+        return hmac.compare_digest(provided.strip(), self.token)
+
+    def _extract_token(self, scope: dict[str, Any]) -> str | None:
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+        auth_header = headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            return auth_header[7:].strip()
+        api_key = headers.get("x-api-key")
+        if api_key:
+            return api_key.strip()
+        qs = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+        if qs.get("token"):
+            return qs["token"][0].strip()
+        return None
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[..., Awaitable[Any]],
+        send: Callable[..., Awaitable[Any]],
+    ) -> None:
+        if scope.get("type") != "http" or not self.token:
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        if path == "/health":
+            await self.app(scope, receive, send)
+            return
+
+        provided = self._extract_token(scope)
+        authorized = self._is_valid_token(provided)
+
+        # 允许已鉴权 /sse 握手签发的 session_id 访问 /messages 端点（兼容不支持自定义 Header 的 SSE 客户端）
+        if not authorized and path.startswith("/messages"):
+            qs = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+            sids = qs.get("session_id") or []
+            if sids and sids[0] in self._authorized_sse_set:
+                authorized = True
+
+        if not authorized:
+            resp = JSONResponse(
+                {
+                    "error": "unauthorized",
+                    "message": "缺少或无效的访问令牌，请在请求头传入 Authorization: Bearer <token>（或 X-API-Key / ?token=）",
+                },
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        if path == "/sse":
+            async def _capture_sse_session_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.body":
+                    body = message.get("body") or b""
+                    if b"session_id=" in body:
+                        text = body.decode("utf-8", errors="ignore")
+                        for m in _SSE_SESSION_ID_RE.finditer(text):
+                            self._record_sse_session(m.group(1))
+                await send(message)
+
+            await self.app(scope, receive, _capture_sse_session_send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def create_http_app(
+    *,
+    auth_token: str = "",
+    allowed_hosts: list[str] | None = None,
+    enable_streamable_http: bool = True,
+    enable_sse: bool = True,
+) -> Any:
+    """构建在线 HTTP MCP ASGI 应用（支持同时挂载 Streamable HTTP `/mcp` 与 SSE `/sse` 双协议及 Token 鉴权）。"""
+    if allowed_hosts:
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=[f"http://{h}" for h in allowed_hosts]
+            + [f"https://{h}" for h in allowed_hosts],
+        )
+    else:
+        # 在线监听 0.0.0.0 / 内网 / Tailscale IP 时由 Token 鉴权中间件保障安全，避免误拦合法 Host 头
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+        )
+
+    # 重置懒加载 session_manager 以确保应用最新的 transport_security 配置
+    mcp._session_manager = None
+
+    endpoints: dict[str, str] = {}
+    routes: list[Any] = []
+    lifespan_fn = None
+
+    if enable_streamable_http:
+        stream_app = mcp.streamable_http_app()
+        routes.extend(stream_app.routes)
+        endpoints["streamable_http"] = mcp.settings.streamable_http_path
+
+        def _lifespan(_app: Any) -> Any:
+            return mcp.session_manager.run()
+
+        lifespan_fn = _lifespan
+
+    if enable_sse:
+        sse_sub_app = mcp.sse_app()
+        routes.extend(sse_sub_app.routes)
+        endpoints["sse"] = mcp.settings.sse_path
+
+    async def _health(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "service": "lcsc-auto-selector",
+                "auth_required": bool(auth_token),
+                "endpoints": endpoints,
+            }
+        )
+
+    routes.insert(0, Route("/health", endpoint=_health, methods=["GET"]))
+    app: Any = Starlette(debug=mcp.settings.debug, routes=routes, lifespan=lifespan_fn)
+    if auth_token:
+        app = _BearerOrQueryTokenMiddleware(app, token=auth_token)
+    return app
+
+
+def main(argv: list[str] | None = None) -> None:
+    settings = LCSCSettings()
+    parser = argparse.ArgumentParser(
+        prog="lcsc-mcp",
+        description="LCSC Auto Selector MCP Server（支持 stdio 与在线 HTTP/SSE 双协议）",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "http", "streamable-http", "sse"),
+        default=settings.mcp_transport,
+        help="传输模式：stdio（默认）、http（同时开启 /mcp 与 /sse）、streamable-http 或 sse",
+    )
+    parser.add_argument(
+        "--host",
+        default=settings.mcp_host,
+        help="HTTP 监听地址（默认 127.0.0.1；需远程/局域网访问时设为 0.0.0.0）",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=settings.mcp_port,
+        help="HTTP 监听端口（默认 8765）",
+    )
+    parser.add_argument(
+        "--token",
+        default=settings.mcp_auth_token,
+        help="HTTP 访问鉴权令牌（也可通过环境变量 LCSC_MCP_AUTH_TOKEN 配置）",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="仅限受信任内网：显式允许在非回环地址上不启用 Token 鉴权（不推荐）",
+    )
+    args = parser.parse_args(argv)
+
+    if args.transport == "stdio":
+        mcp.run()
+        return
+
+    token = (args.token or "").strip()
+    if args.host not in _LOOPBACK_HOSTS and not token and not args.allow_unauthenticated:
+        raise SystemExit(
+            f"安全拦截：监听非本机地址 {args.host}:{args.port} 时必须通过 --token 或 "
+            "LCSC_MCP_AUTH_TOKEN 设置访问令牌（避免暴露本机立创商城登录态）。"
+        )
+
+    app = create_http_app(
+        auth_token=token,
+        allowed_hosts=settings.mcp_allowed_host_list or None,
+        enable_streamable_http=args.transport in ("http", "streamable-http"),
+        enable_sse=args.transport in ("http", "sse"),
+    )
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":

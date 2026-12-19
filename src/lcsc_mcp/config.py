@@ -63,6 +63,15 @@ class LCSCSettings(BaseSettings):
     preferred_warehouses: str = Field(default="广东仓,江苏仓")
     rules_file: Path | None = Field(default=None)
     coupon_cache_ttl_sec: int = Field(default=300, ge=0)
+    mcp_transport: str = Field(default="stdio")
+    mcp_host: str = Field(default="127.0.0.1")
+    mcp_port: int = Field(default=8765, ge=1, le=65535)
+    mcp_auth_token: str = Field(default="")
+    mcp_allowed_hosts: str = Field(default="")
+
+    @property
+    def mcp_allowed_host_list(self) -> list[str]:
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
     @property
     def preferred_warehouse_list(self) -> list[str]:

@@ -77,11 +77,16 @@ cp .env.example .env
 pytest
 ruff check src tests
 
-# 5. 启动 MCP Server（stdio 模式）
+# 5. 启动 MCP Server（默认 stdio 模式）
 lcsc-mcp
+
+# 6. 或启动在线 HTTP/SSE 双协议 MCP Server（同时暴露 /mcp、/sse 与 /health，支持 Bearer / X-API-Key / ?token= 鉴权）
+lcsc-mcp --transport http --host 0.0.0.0 --port 8765 --token "your-strong-random-token"
 ```
 
 ### MCP 客户端配置示例
+
+**本地 stdio 模式：**
 
 ```json
 {
@@ -96,6 +101,23 @@ lcsc-mcp
   }
 }
 ```
+
+**在线 Streamable HTTP / SSE 模式：**
+
+```json
+{
+  "mcpServers": {
+    "lcsc-auto-selector": {
+      "url": "http://<server-ip>:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer your-strong-random-token"
+      }
+    }
+  }
+}
+```
+
+> 兼容旧版 SSE 客户端时，可将 `url` 改为 `http://<server-ip>:8765/sse`（或不支持自定义 Header 时使用 `http://<server-ip>:8765/sse?token=your-strong-random-token`）。
 
 ## 开发路线图（Roadmap）
 
