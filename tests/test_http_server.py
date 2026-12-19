@@ -66,6 +66,8 @@ async def test_http_server_auth_health_streamable_http_and_sse() -> None:
             h_json = h.json()
             assert h_json["status"] == "ok"
             assert h_json["auth_required"] is True
+            assert h_json["multi_account_enabled"] is True
+            assert h_json["account_count"] >= 1
             assert h_json["endpoints"] == {"streamable_http": "/mcp", "sse": "/sse"}
 
             # 2. 缺少 Token 或错误 Token 必须拦截返回 401
@@ -90,6 +92,14 @@ async def test_http_server_auth_health_streamable_http_and_sse() -> None:
             names = {t.name for t in tools.tools}
             assert "search_components" in names
             assert "find_coupon_filler_bundle" in names
+            assert {
+                "list_accounts",
+                "add_account",
+                "switch_account",
+                "update_account",
+                "remove_account",
+                "import_account_cookies",
+            }.issubset(names)
 
             res = await session.call_tool(
                 "calculate_coupon_plan",
@@ -316,7 +326,75 @@ async def test_oauth21_discovery_dcr_pkce_consent_refresh_and_mcp_call(tmp_path:
             ):
                 await session2.initialize()
                 tools2 = await session2.list_tools()
-                assert len(tools2.tools) >= 9
+                assert len(tools2.tools) >= 15
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_http_mcp_multi_account_tools_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证在线 HTTP MCP (/mcp) 端到端调用多账号管理工具（隔离 tmp_path，不污染本地 .browser_data）。"""
+    import json
+
+    from lcsc_mcp import server as mcp_server
+    from lcsc_mcp.accounts import AccountManager
+
+    isolated_mgr = AccountManager(browser_data_dir=tmp_path)
+    monkeypatch.setattr(mcp_server.client, "account_manager", isolated_mgr)
+
+    token = "multi_account_http_test_token"
+    async with (
+        _run_test_http_server(token) as base_url,
+        streamablehttp_client(
+            f"{base_url}/mcp",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as (read_s, write_s, _),
+        ClientSession(read_s, write_s) as session,
+    ):
+        await session.initialize()
+
+        # 1. list_accounts 初始仅含 default
+        r_list = await session.call_tool("list_accounts", {})
+        assert not r_list.isError
+        data_list = json.loads(r_list.content[0].text)  # type: ignore[union-attr]
+        assert data_list["active_account"] == "default"
+        assert data_list["total"] == 1
+
+        # 2. add_account 新增 work 并切换激活
+        r_add = await session.call_tool(
+            "add_account",
+            {"account_id": "work", "label": "公司号", "notes": "团队备料", "set_active": True},
+        )
+        assert not r_add.isError
+        data_add = json.loads(r_add.content[0].text)  # type: ignore[union-attr]
+        assert data_add["active_account"] == "work"
+        assert (tmp_path / "accounts" / "work").is_dir()
+
+        # 3. update_account 更新备注
+        r_upd = await session.call_tool(
+            "update_account",
+            {"account_id": "work", "label": "公司主力采购号"},
+        )
+        assert not r_upd.isError
+        data_upd = json.loads(r_upd.content[0].text)  # type: ignore[union-attr]
+        assert data_upd["account"]["label"] == "公司主力采购号"
+
+        # 4. switch_account 切回 default
+        r_sw = await session.call_tool("switch_account", {"account_id": "default"})
+        assert not r_sw.isError
+        assert json.loads(r_sw.content[0].text)["active_account"] == "default"  # type: ignore[union-attr]
+
+        # 5. remove_account 删除 work 及独立目录
+        r_rm = await session.call_tool(
+            "remove_account",
+            {"account_id": "work", "delete_browser_data": True},
+        )
+        assert not r_rm.isError
+        data_rm = json.loads(r_rm.content[0].text)  # type: ignore[union-attr]
+        assert data_rm["removed_account"] == "work"
+        assert data_rm["deleted_browser_data"] is True
+        assert not (tmp_path / "accounts" / "work").exists()

@@ -6,11 +6,14 @@ import asyncio
 import contextlib
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
+from playwright.async_api import Error as PlaywrightError
 
+from lcsc_mcp.accounts import DEFAULT_ACCOUNT_ID, AccountManager, parse_cookies_input
 from lcsc_mcp.browser import LCSCBrowserExecutor
 from lcsc_mcp.config import LCSCSettings, RulesConfig
 from lcsc_mcp.coupons import (
@@ -107,6 +110,8 @@ class LCSCClient:
         request_delay_sec: float | None = None,
         http_client: httpx.AsyncClient | None = None,
         browser_executor: LCSCBrowserExecutor | None = None,
+        default_account: str | None = None,
+        browser_executor_factory: Callable[[str, Path], LCSCBrowserExecutor] | None = None,
     ) -> None:
         self.settings = LCSCSettings()
         self.rules: RulesConfig = self.settings.load_rules()
@@ -123,14 +128,44 @@ class LCSCClient:
 
         self._external_http = http_client is not None
         self._http: httpx.AsyncClient | None = http_client
-        self._browser = browser_executor or LCSCBrowserExecutor(
+        self._injected_browser = browser_executor
+        self._browser_executor_factory = browser_executor_factory
+        self._persist_login_checks = not (browser_executor is not None and browser_data_dir is None)
+
+        self.account_manager = AccountManager(
             browser_data_dir=self.browser_data_dir,
-            headless=self.headless,
-            request_delay_sec=self.request_delay_sec,
+            default_account=default_account or self.settings.default_account,
         )
+        self._browser_executors: dict[str, LCSCBrowserExecutor] = {}
+        if browser_executor is not None:
+            self._browser_executors[DEFAULT_ACCOUNT_ID] = browser_executor
 
         self._coupon_cache_payload: dict[str, Any] | None = None
         self._coupon_cache_ts: float = 0.0
+
+    def _get_browser_executor(self, account_id: str | None = None) -> tuple[str, LCSCBrowserExecutor]:
+        resolved_id = self.account_manager.resolve_account_id(account_id)
+        executor = self._browser_executors.get(resolved_id)
+        if executor is None:
+            profile_dir = self.account_manager.get_browser_dir(resolved_id)
+            if self._browser_executor_factory is not None:
+                executor = self._browser_executor_factory(resolved_id, profile_dir)
+            elif self._injected_browser is not None and resolved_id == DEFAULT_ACCOUNT_ID:
+                executor = self._injected_browser
+            else:
+                executor = LCSCBrowserExecutor(
+                    browser_data_dir=profile_dir,
+                    headless=self.headless,
+                    request_delay_sec=self.request_delay_sec,
+                    account_id=resolved_id,
+                )
+            self._browser_executors[resolved_id] = executor
+        return resolved_id, executor
+
+    @property
+    def _browser(self) -> LCSCBrowserExecutor:
+        _, executor = self._get_browser_executor(None)
+        return executor
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -900,21 +935,204 @@ class LCSCClient:
             "summary_note": summary,
         }
 
+    async def list_accounts(self, check_login: bool = False) -> dict[str, Any]:
+        """列出所有已配置的立创商城账号及当前激活账号；可选逐个实时检查登录状态。"""
+        profiles = self.account_manager.list_accounts()
+        live_checks: dict[str, dict[str, Any]] = {}
+        if check_login:
+            for profile in profiles:
+                try:
+                    live_checks[profile.account_id] = await self.check_login_status(
+                        account=profile.account_id
+                    )
+                except (PlaywrightError, RuntimeError, ValueError, OSError) as exc:
+                    live_checks[profile.account_id] = {
+                        "status": "error",
+                        "logged_in": False,
+                        "message": f"检查账号 {profile.account_id} 登录态失败：{exc}",
+                    }
+            profiles = self.account_manager.list_accounts()
+
+        accounts_out: list[dict[str, Any]] = []
+        for profile in profiles:
+            item = profile.model_dump()
+            if profile.account_id in live_checks:
+                item["live_check"] = live_checks[profile.account_id]
+            accounts_out.append(item)
+
+        return {
+            "active_account": self.account_manager.active_account_id,
+            "total": len(accounts_out),
+            "accounts": accounts_out,
+        }
+
+    def add_account(
+        self,
+        account_id: str,
+        *,
+        label: str = "",
+        notes: str = "",
+        set_active: bool = False,
+    ) -> dict[str, Any]:
+        """新增一个拥有独立持久化浏览器目录的立创商城账号配置。"""
+        profile = self.account_manager.add_account(
+            account_id,
+            label=label,
+            notes=notes,
+            set_active=set_active,
+        )
+        return {
+            "status": "created",
+            "active_account": self.account_manager.active_account_id,
+            "account": profile.model_dump(),
+            "message": (
+                f"已创建账号 {profile.account_id}（备注名：{profile.label}，"
+                f"独立目录：{profile.browser_data_dir}）"
+                + ("，并已设为当前默认激活账号。" if profile.is_active else "。")
+                + "请通过 import_account_cookies 导入 Cookie 或在桌面模式调用 check_browser_session 登录该账号。"
+            ),
+        }
+
+    def switch_account(self, account_id: str) -> dict[str, Any]:
+        """切换当前默认激活的立创商城账号（持久化保存）。"""
+        profile = self.account_manager.switch_account(account_id)
+        return {
+            "status": "switched",
+            "active_account": profile.account_id,
+            "account": profile.model_dump(),
+            "message": (
+                f"已将当前默认激活账号切换为 {profile.account_id}"
+                + (f"（{profile.label}）" if profile.label else "")
+                + "，后续未显式指定 account 参数的领券与加购操作都将作用于该账号。"
+            ),
+        }
+
+    def update_account(
+        self,
+        account_id: str,
+        *,
+        label: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """更新指定立创商城账号的显示名称或备注信息。"""
+        profile = self.account_manager.update_account(
+            account_id,
+            label=label,
+            notes=notes,
+        )
+        return {
+            "status": "updated",
+            "active_account": self.account_manager.active_account_id,
+            "account": profile.model_dump(),
+            "message": f"已更新账号 {profile.account_id} 的配置信息。",
+        }
+
+    def remove_account(
+        self,
+        account_id: str,
+        *,
+        delete_browser_data: bool = False,
+    ) -> dict[str, Any]:
+        """移除指定立创商城账号配置（内置 default 账号受保护不可删除）。"""
+        info = self.account_manager.remove_account(
+            account_id,
+            delete_browser_data=delete_browser_data,
+        )
+        self._browser_executors.pop(info["removed_account"], None)
+        return {
+            "status": "removed",
+            **info,
+            "message": (
+                f"已移除账号 {info['removed_account']}"
+                + ("并清理了独立浏览器目录" if info["deleted_browser_data"] else "（保留了浏览器目录文件）")
+                + (
+                    f"，因该账号原为激活账号，已自动切回 {info['active_account']}。"
+                    if info["was_active"]
+                    else "。"
+                )
+            ),
+        }
+
+    async def import_account_cookies(
+        self,
+        *,
+        cookies: list[dict[str, Any]] | None = None,
+        cookies_json: str = "",
+        cookie_header: str = "",
+        account: str | None = None,
+        default_domain: str = ".szlcsc.com",
+        verify_login: bool = True,
+    ) -> dict[str, Any]:
+        """为指定立创商城账号导入浏览器 Cookie（便于在线/无桌面环境配置多账号登录态）。"""
+        normalized, skipped_other_domains = parse_cookies_input(
+            cookies=cookies,
+            cookies_json=cookies_json,
+            cookie_header=cookie_header,
+            default_domain=default_domain,
+        )
+        resolved_id, executor = self._get_browser_executor(account)
+        profile = self.account_manager.get_account(resolved_id)
+
+        result = await executor.import_cookies(normalized, verify_login=verify_login)
+        status = str(result.get("status") or "")
+        if self._persist_login_checks and status in (
+            "logged_in",
+            "not_logged_in",
+            "needs_manual_verification",
+        ):
+            self.account_manager.record_login_check(
+                resolved_id,
+                status=status,
+                lcsc_account_name=str(result.get("account_name") or ""),
+            )
+
+        return {
+            **result,
+            "account": resolved_id,
+            "account_label": profile.label,
+            "skipped_other_domains": skipped_other_domains,
+        }
+
     async def check_login_status(
         self,
         open_login_page: bool = False,
         wait_seconds: int = 0,
+        account: str | None = None,
     ) -> dict[str, Any]:
-        """检查持久化浏览器目录中的立创商城登录状态。"""
-        return await self._browser.check_session(
+        """检查指定账号（默认当前激活账号）持久化浏览器目录中的立创商城登录状态。"""
+        resolved_id, executor = self._get_browser_executor(account)
+        profile = self.account_manager.get_account(resolved_id)
+        result = await executor.check_session(
             open_login_page=open_login_page,
             wait_seconds=wait_seconds,
         )
+        status = str(result.get("status") or "")
+        if self._persist_login_checks and status in (
+            "logged_in",
+            "not_logged_in",
+            "needs_manual_verification",
+        ):
+            self.account_manager.record_login_check(
+                resolved_id,
+                status=status,
+                lcsc_account_name=str(result.get("account_name") or ""),
+            )
+        return {
+            **result,
+            "account": resolved_id,
+            "account_label": profile.label,
+        }
 
-    async def claim_coupons(self, coupon_ids: list[str]) -> list[dict[str, Any]]:
-        """通过 Playwright 持久化登录态批量领取目标样品券（支持传入优惠券 ID、UUID 或品牌名称）。"""
+    async def claim_coupons(
+        self,
+        coupon_ids: list[str],
+        account: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """通过 Playwright 持久化登录态批量领取目标样品券（支持传入优惠券 ID、UUID 或品牌名称，可指定账号）。"""
         if not coupon_ids:
             return []
+
+        resolved_id, executor = self._get_browser_executor(account)
 
         # 拉取全量商品券（包含新人/已领完状态）以确保显式指定的 ID/UUID 均能精确解析到状态
         all_coupons = await self.fetch_public_coupons(
@@ -970,12 +1188,30 @@ class LCSCClient:
                 }
             )
 
-        return await self._browser.claim_coupons(targets)
+        raw_results = await executor.claim_coupons(targets)
+        statuses = {str(r.get("status") or "") for r in raw_results}
+        if self._persist_login_checks:
+            if "not_logged_in" in statuses:
+                self.account_manager.record_login_check(resolved_id, status="not_logged_in")
+            elif "needs_manual_verification" in statuses:
+                self.account_manager.record_login_check(
+                    resolved_id, status="needs_manual_verification"
+                )
+            elif statuses & {"claimed", "already_claimed"}:
+                self.account_manager.record_login_check(resolved_id, status="logged_in")
 
-    async def add_to_cart(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """通过 Playwright 持久化登录态将选定 SKU 与数量批量加入立创商城购物车。"""
+        return [{**entry, "account": resolved_id} for entry in raw_results]
+
+    async def add_to_cart(
+        self,
+        items: list[dict[str, Any]],
+        account: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """通过 Playwright 持久化登录态将选定 SKU 与数量批量加入指定账号的立创商城购物车。"""
         if not items:
             return []
+
+        resolved_id, executor = self._get_browser_executor(account)
 
         resolved_items: list[dict[str, Any]] = []
         for entry in items:
@@ -1065,4 +1301,16 @@ class LCSCClient:
                 }
             )
 
-        return await self._browser.add_to_cart(resolved_items)
+        raw_receipts = await executor.add_to_cart(resolved_items)
+        statuses = {str(r.get("status") or "") for r in raw_receipts}
+        if self._persist_login_checks:
+            if "not_logged_in" in statuses:
+                self.account_manager.record_login_check(resolved_id, status="not_logged_in")
+            elif "needs_manual_verification" in statuses:
+                self.account_manager.record_login_check(
+                    resolved_id, status="needs_manual_verification"
+                )
+            elif any(r.get("status") == "added" and r.get("logged_in") for r in raw_receipts):
+                self.account_manager.record_login_check(resolved_id, status="logged_in")
+
+        return [{**receipt, "account": resolved_id} for receipt in raw_receipts]

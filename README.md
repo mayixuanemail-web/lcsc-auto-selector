@@ -15,7 +15,7 @@
   - 高速拉取公开品牌样品券（自动过滤运费券、新人/身份限制券及不匹配指定类目券）；
   - 智能展开封装别名（如 `PDFN5x6` 自动覆盖 `DFN-8(5x6)`、`LFPAK56` 等）并构建带单位换算的参数范围筛选表达式（如 `<=15mΩ`、`>=60V`）；
   - 结合 `splitRatio`（最小包装倍数）与阶梯价拐点，精确计算每张满减券的最小合法凑单数量、券后总价、折合单颗成本与多厂家组合分单清单，杜绝 LLM 算数幻觉。
-- **浏览器执行层（Playwright 持久化上下文 + 自动 Xvfb 托管）**：复用本地 `.browser_data` 登录态（自动等待嘉立创 CAS 通行证跨子域单点登录水合），安全完成敏感写操作（领取样品券、批量加入购物车）；Linux 无桌面环境下自动按需托管 `Xvfb` 虚拟显示器以规避 CDN 对 `HeadlessChrome` 的拦截；遇到安全滑块/验证码时严格停止自动操作并交由人工接管。
+- **浏览器执行层（Playwright 持久化上下文 + 多账号隔离 + 自动 Xvfb 托管）**：内置 `default` 账号直接复用 `.browser_data` 登录态，新增账号自动分配 `.browser_data/accounts/<account_id>` 独立浏览器目录（互不干扰 Cookie/购物车/领券状态）；支持跨子域 CAS SSO 水合、在线/无桌面环境远程导入 Cookie（`import_account_cookies`）及安全滑块检测停机。
 
 ## MCP Tools 清单
 
@@ -27,9 +27,15 @@
 | `calculate_coupon_plan` | 计算 | 结合阶梯价、起订步长与满减门槛，计算各候选 SKU 的最优凑单数量与券后单颗成本 |
 | `plan_multi_brand_order` | 计算 | 生成跨厂家分单凑券全局最优组合清单（每品牌限用 1 张样品券，绝不贵于无券直买），直接输出待领券列表与待加购列表 |
 | `find_coupon_filler_bundle` | 只读/计算 | 针对单价略低于品牌样品券门槛的样品，跨分类检索同品牌极低价现货凑单品并精算跨 SKU 凑券方案 |
-| `check_browser_session` | 状态/引导 | 检查 `.browser_data` 中的立创商城登录态，桌面有头模式下支持打开登录页等待人工扫码 |
-| `claim_coupons` | 写操作 | 复用 Playwright 登录态自动领取目标优惠券（支持传入优惠券 ID、UUID 或品牌名称，自动幂等判重） |
-| `add_to_cart` | 写操作 | 自动对齐起订步长并将确认的多厂家 SKU 与凑单数量批量加入立创商城购物车（权限严格止步于加购） |
+| `list_accounts` | 账号管理 | 列出所有已配置的立创商城账号、当前激活账号与登录状态（可选 `check_login=True` 实时巡检全部账号） |
+| `add_account` | 账号管理 | 新增独立隔离浏览器目录的立创商城账号配置（支持设置显示名称、备注及是否立即激活） |
+| `switch_account` | 账号管理 | 持久化切换当前默认激活的立创商城账号，后续未指定 `account` 的领券/加购均作用于该账号 |
+| `update_account` | 账号管理 | 修改指定立创商城账号的显示名称或备注信息 |
+| `remove_account` | 账号管理 | 移除账号配置（内置 `default` 账号受保护不可删除；可选清理独立浏览器目录） |
+| `import_account_cookies` | 账号管理 | 为指定账号导入浏览器 Cookie（支持 JSON 数组 / `storage_state` / `Cookie` 请求头），便于在线/无桌面服务器远程登录多账号 |
+| `check_browser_session` | 状态/引导 | 检查指定账号（默认当前激活账号）的立创商城登录态，桌面有头模式下支持打开登录页等待人工扫码 |
+| `claim_coupons` | 写操作 | 复用指定账号（默认当前激活账号）的 Playwright 登录态自动领取目标优惠券（支持传入优惠券 ID、UUID 或品牌名称，自动幂等判重） |
+| `add_to_cart` | 写操作 | 自动对齐起订步长并将确认的多厂家 SKU 与凑单数量批量加入指定账号（默认当前激活账号）的立创商城购物车（权限严格止步于加购） |
 
 ## 目录结构
 
@@ -46,13 +52,17 @@ lcsc-auto-selector/
 │   ├── coupons.py                  # 公开样品券解析、身份/类目过滤与品牌映射索引
 │   ├── search.py                   # 封装别名展开、带单位参数范围构建、阶梯价换算与多品牌均衡采样
 │   ├── optimizer.py                # 确定性跨阶梯凑单与多厂家分单组合精算引擎
+│   ├── accounts.py                 # 多账号注册表、独立浏览器目录隔离与 Cookie 导入解析
 │   ├── browser.py                  # Playwright 持久化上下文、CAS 水合、自动 Xvfb 与领券/加购执行器
-│   ├── client.py                   # 立创商城 HTTPX 只读层与 Playwright 写操作统一客户端
-│   └── server.py                   # FastMCP Server 入口与 Tool 注册
+│   ├── client.py                   # 立创商城 HTTPX 只读层与 Playwright 多账号写操作统一客户端
+│   ├── oauth.py                    # 在线 MCP 标准 OAuth 2.1 + PKCE + DCR 授权服务
+│   └── server.py                   # FastMCP Server 入口、Tool 注册与在线 HTTP/SSE 托管
 ├── tests/
+│   ├── test_accounts.py            # 多账号隔离、持久化、Cookie 导入与客户端编排单元测试
 │   ├── test_optimizer.py           # 凑单与多厂家组合精算引擎单元测试
 │   ├── test_coupons_and_search.py  # 优惠券过滤、类目校验、封装展开与参数换算单元测试
-│   └── test_client_and_server.py   # 客户端 Mock 编排与真实 MCP stdio 协议握手联调测试
+│   ├── test_client_and_server.py   # 客户端 Mock 编排与真实 MCP stdio 协议握手联调测试
+│   └── test_http_server.py         # 在线 HTTP/SSE、OAuth 2.1 与多账号 MCP 工具端到端测试
 ├── .env.example                    # 本地环境与浏览器目录配置模板
 ├── pyproject.toml                  # Python 项目与依赖配置
 ├── LICENSE                         # MIT 开源协议

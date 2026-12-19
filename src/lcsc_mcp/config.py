@@ -58,6 +58,7 @@ class LCSCSettings(BaseSettings):
     )
 
     browser_data_dir: Path = Field(default=Path("./.browser_data"))
+    default_account: str = Field(default="default")
     headless: bool = Field(default=False)
     request_delay_sec: float = Field(default=1.0, ge=0.0)
     preferred_warehouses: str = Field(default="广东仓,江苏仓")

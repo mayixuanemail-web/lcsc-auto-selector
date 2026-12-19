@@ -38,12 +38,14 @@ from lcsc_mcp.optimizer import build_multi_brand_portfolio, rank_multi_brand_pla
 mcp = FastMCP(
     "lcsc-auto-selector",
     instructions=(
-        "立创商城（szlcsc.com）自动元器件选型、品牌样品券匹配、凑单精算与购物车自动化助手。"
+        "立创商城（szlcsc.com）自动元器件选型、品牌样品券匹配、凑单精算、多账号管理与购物车自动化助手。"
         "推荐选型流程：1) 可选调用 get_catalog_parameters 了解目标品类参数、封装标签及关联候选分类（candidate_catalogs）；"
         "2) 调用 search_components 检索多厂家有券候选器件与无券低价基准；"
         "3) 调用 calculate_coupon_plan 或 plan_multi_brand_order 精确计算凑单数量与券后成本；"
         "若某高价值样品单价略低于该品牌满减券门槛，可调用 find_coupon_filler_bundle 自动跨分类寻找同品牌极低价凑单品；"
-        "4) 经用户确认后调用 claim_coupons 领券并调用 add_to_cart 批量加购（最终结算由用户手动完成）。"
+        "4) 多账号管理：可调用 list_accounts / add_account / switch_account / update_account / remove_account 管理多个隔离的立创账号，"
+        "在在线/无桌面环境下可调用 import_account_cookies 为指定账号导入登录 Cookie；"
+        "5) 经用户确认后调用 claim_coupons 领券并调用 add_to_cart 批量加购（均支持通过可选 account 参数指定目标账号，未传时默认使用当前激活账号；最终结算由用户手动完成）。"
     ),
 )
 client = LCSCClient()
@@ -235,30 +237,138 @@ async def find_coupon_filler_bundle(
 
 
 @mcp.tool()
-async def check_browser_session(
-    open_login_page: bool = False,
-    wait_seconds: int = 0,
+async def list_accounts(check_login: bool = False) -> dict[str, Any]:
+    """列出所有已配置的立创商城账号、当前激活账号与登录态元数据。
+
+    Args:
+        check_login: 是否逐一打开对应独立浏览器目录实时巡检登录态（较耗时），默认 False 返回已缓存状态。
+    """
+    return await client.list_accounts(check_login=check_login)
+
+
+@mcp.tool()
+def add_account(
+    account_id: str,
+    label: str = "",
+    notes: str = "",
+    set_active: bool = False,
 ) -> dict[str, Any]:
-    """检查本地持久化浏览器目录中的立创商城登录态；桌面有头模式下可选打开登录页等待人工扫码。"""
-    return await client.check_login_status(
-        open_login_page=open_login_page,
-        wait_seconds=wait_seconds,
+    """新增一个拥有独立隔离浏览器目录的立创商城账号配置（不存储明文密码）。
+
+    Args:
+        account_id: 唯一账号标识（1~32 位小写字母、数字、下划线或连字符，如 "work"、"alt1"）。
+        label: 可选显示名称（如 "公司采购号"、"备用打样号"）。
+        notes: 可选备注说明（如 "PLUS会员"、"仅用于团队打样"）。
+        set_active: 创建后是否立即切换为当前默认激活账号，默认 False。
+    """
+    return client.add_account(
+        account_id=account_id,
+        label=label,
+        notes=notes,
+        set_active=set_active,
     )
 
 
 @mcp.tool()
-async def claim_coupons(coupon_ids: list[str]) -> list[dict[str, Any]]:
-    """复用本地浏览器登录态，自动领取指定 ID、UUID 或品牌名称的立创商城样品券。"""
-    return await client.claim_coupons(coupon_ids=coupon_ids)
+def switch_account(account_id: str) -> dict[str, Any]:
+    """切换当前默认激活的立创商城账号（持久化保存，后续未显式指定 account 的领券与加购均作用于该账号）。"""
+    return client.switch_account(account_id=account_id)
 
 
 @mcp.tool()
-async def add_to_cart(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """将确认后的元器件列表（每项含 `product_code` 与 `qty`）批量加入立创商城购物车。
+def update_account(
+    account_id: str,
+    label: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """修改指定立创商城账号的显示名称（label）或备注说明（notes）。"""
+    return client.update_account(
+        account_id=account_id,
+        label=label,
+        notes=notes,
+    )
+
+
+@mcp.tool()
+def remove_account(
+    account_id: str,
+    delete_browser_data: bool = False,
+) -> dict[str, Any]:
+    """移除指定的立创商城账号配置（内置 default 账号受保护不可删除；若移除的是当前激活账号将自动切回 default）。
+
+    Args:
+        account_id: 待移除的账号标识。
+        delete_browser_data: 是否同时删除该账号的独立持久化浏览器目录（谨慎操作），默认 False。
+    """
+    return client.remove_account(
+        account_id=account_id,
+        delete_browser_data=delete_browser_data,
+    )
+
+
+@mcp.tool()
+async def import_account_cookies(
+    cookies_json: str = "",
+    cookie_header: str = "",
+    account: str | None = None,
+    default_domain: str = ".szlcsc.com",
+    verify_login: bool = True,
+) -> dict[str, Any]:
+    """为指定立创商城账号导入浏览器 Cookie 并可选立即校验登录态（适用于在线/无桌面服务器远程配置多账号登录态）。
+
+    支持两种输入方式（二选一即可，自动过滤仅保留 szlcsc.com 与 jlc.com 域名的 Cookie）：
+    - `cookies_json`: 浏览器插件（如 Cookie-Editor / EditThisCookie）导出的 JSON 数组字符串，或 Playwright `storage_state` JSON。
+    - `cookie_header`: 浏览器 DevTools 复制的 `Cookie:` 请求头字符串（如 `name1=val1; name2=val2`）。
+
+    Args:
+        cookies_json: Cookie JSON 数组或 storage_state JSON 字符串。
+        cookie_header: 原始 HTTP Cookie 请求头字符串。
+        account: 目标账号标识；省略时作用于当前默认激活账号。
+        default_domain: 使用 `cookie_header` 或缺少 domain 字段时使用的默认域名，默认 `.szlcsc.com`。
+        verify_login: 导入后是否立即访问立创商城页面验证登录态有效性，默认 True。
+    """
+    return await client.import_account_cookies(
+        cookies_json=cookies_json,
+        cookie_header=cookie_header,
+        account=account,
+        default_domain=default_domain,
+        verify_login=verify_login,
+    )
+
+
+@mcp.tool()
+async def check_browser_session(
+    open_login_page: bool = False,
+    wait_seconds: int = 0,
+    account: str | None = None,
+) -> dict[str, Any]:
+    """检查指定账号（默认当前激活账号）持久化浏览器目录中的立创商城登录态；桌面有头模式下可选打开登录页等待人工扫码。"""
+    return await client.check_login_status(
+        open_login_page=open_login_page,
+        wait_seconds=wait_seconds,
+        account=account,
+    )
+
+
+@mcp.tool()
+async def claim_coupons(
+    coupon_ids: list[str],
+    account: str | None = None,
+) -> list[dict[str, Any]]:
+    """复用指定账号（默认当前激活账号）的浏览器登录态，自动领取指定 ID、UUID 或品牌名称的立创商城样品券。"""
+    return await client.claim_coupons(coupon_ids=coupon_ids, account=account)
+
+
+@mcp.tool()
+async def add_to_cart(
+    items: list[dict[str, Any]],
+    account: str | None = None,
+) -> list[dict[str, Any]]:
+    """将确认后的元器件列表（每项含 `product_code` 与 `qty`）批量加入指定账号（默认当前激活账号）的立创商城购物车。
 
     工具权限严格止步于加入购物车，返回加购回执与购物车链接，由用户在商城核对并手动结算。
     """
-    return await client.add_to_cart(items=items)
+    return await client.add_to_cart(items=items, account=account)
 
 
 _SSE_SESSION_ID_RE = re.compile(r"session_id=([a-zA-Z0-9_-]{8,128})")
@@ -491,6 +601,8 @@ def create_http_app(
             "service": "lcsc-auto-selector",
             "auth_required": bool(auth_token),
             "auth_mode": auth_mode,
+            "multi_account_enabled": True,
+            "account_count": len(client.account_manager.list_accounts()),
             "endpoints": endpoints,
         }
         if use_oauth:

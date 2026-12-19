@@ -248,3 +248,21 @@ class MultiBrandPortfolioPlan(BaseModel):
         default=None, description="同数量下全场最低价无券单品对比基准"
     )
     summary_note: str = Field(default="", description="多厂家凑单组合策略总结")
+
+
+class AccountProfile(BaseModel):
+    """立创商城多账号配置与登录态元数据（绝不存储账号密码，仅管理隔离的浏览器目录）。"""
+
+    account_id: str = Field(..., description="账号唯一标识（字母、数字、下划线或连字符，如 default、work、alt1）")
+    label: str = Field(default="", description="人类可读备注名（如 主力号、公司采购号）")
+    notes: str = Field(default="", description="账号备注（如 PLUS会员、仅用于打样）")
+    browser_data_dir: str = Field(..., description="该账号对应的独立持久化浏览器目录路径")
+    is_active: bool = Field(default=False, description="是否为当前默认激活账号")
+    is_default_builtin: bool = Field(default=False, description="是否为内置默认账号（受保护不可删除）")
+    created_at: str = Field(default="", description="账号配置创建时间（ISO 8601）")
+    last_checked_at: str = Field(default="", description="最近一次检查登录态的时间（ISO 8601）")
+    last_login_status: str = Field(
+        default="unknown",
+        description="最近一次已知的登录态：logged_in / not_logged_in / needs_manual_verification / unknown",
+    )
+    lcsc_account_name: str = Field(default="", description="检测到的立创账号名或客户编号（若有）")

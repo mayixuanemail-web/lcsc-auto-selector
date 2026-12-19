@@ -12,9 +12,11 @@ import asyncio
 import contextlib
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -49,6 +51,24 @@ _CAPTCHA_KEYWORDS: tuple[str, ...] = (
     "安全验证",
 )
 
+_XVFB_LOCK = threading.Lock()
+_GREETING_NAME_RE = re.compile(r"您好[，,]\s*([^\s\n|｜/]{2,40})")
+_CUSTOMER_CODE_RE = re.compile(r"\b(\d{4,10}[A-Z])\b")
+
+
+def _extract_lcsc_account_name(top_text: str) -> str:
+    """从立创商城顶部导航栏文本中提取当前登录账号名或客户编号（仅展示标识，不含敏感凭据）。"""
+    snippet = (top_text or "")[:500]
+    m_code = _CUSTOMER_CODE_RE.search(snippet)
+    if m_code:
+        return m_code.group(1)
+    m_greet = _GREETING_NAME_RE.search(snippet)
+    if m_greet:
+        candidate = m_greet.group(1).strip()
+        if candidate and not any(bad in candidate for bad in ("请登录", "登录", "免费注册")):
+            return candidate[:48]
+    return ""
+
 
 class _VirtualDisplay:
     """在无 DISPLAY 的 Linux 环境下按需托管 Xvfb 虚拟显示器（避免立创 CDN 对 HeadlessChrome 返回 567）。"""
@@ -68,36 +88,37 @@ class _VirtualDisplay:
             return env, False
 
         for disp_num in range(99, 135):
-            lock_file = Path(f"/tmp/.X{disp_num}-lock")
-            sock_file = Path(f"/tmp/.X11-unix/X{disp_num}")
-            if lock_file.exists() or sock_file.exists():
-                continue
-            proc = subprocess.Popen(
-                [
-                    xvfb_bin,
-                    f":{disp_num}",
-                    "-screen",
-                    "0",
-                    "1440x900x24",
-                    "-nolisten",
-                    "tcp",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    break
-                if sock_file.exists():
-                    self.proc = proc
-                    self.display = f":{disp_num}"
-                    env["DISPLAY"] = self.display
-                    return env, True
-                time.sleep(0.05)
-            with contextlib.suppress(OSError):
-                proc.terminate()
-                proc.wait(timeout=1.0)
+            with _XVFB_LOCK:
+                lock_file = Path(f"/tmp/.X{disp_num}-lock")
+                sock_file = Path(f"/tmp/.X11-unix/X{disp_num}")
+                if lock_file.exists() or sock_file.exists():
+                    continue
+                proc = subprocess.Popen(
+                    [
+                        xvfb_bin,
+                        f":{disp_num}",
+                        "-screen",
+                        "0",
+                        "1440x900x24",
+                        "-nolisten",
+                        "tcp",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if sock_file.exists():
+                        self.proc = proc
+                        self.display = f":{disp_num}"
+                        env["DISPLAY"] = self.display
+                        return env, True
+                    time.sleep(0.05)
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
 
         return env, False
 
@@ -221,18 +242,24 @@ async def inspect_page_login_state(page: Page) -> dict[str, Any]:
             }
         }"""
     )
+    account_name = _extract_lcsc_account_name(top_text)
+
     if isinstance(probe, dict) and probe.get("ok"):
         login_status = probe.get("loginStatus")
         if login_status in ("yes", True, 1, "1"):
-            return {"logged_in": True, "reason": "立创会话已登录"}
+            return {"logged_in": True, "reason": "立创会话已登录", "account_name": account_name}
         if login_status in ("no", False, 0, "0"):
-            return {"logged_in": False, "reason": "立创接口返回 loginStatus=no"}
+            return {"logged_in": False, "reason": "立创接口返回 loginStatus=no", "account_name": ""}
 
     # 若顶部既没有“免费注册”且包含“退出”或客编特征，视为已登录
     if "退出" in top_text and "免费注册" not in top_text:
-        return {"logged_in": True, "reason": "顶部导航栏检测到已登录账号信息"}
+        return {
+            "logged_in": True,
+            "reason": "顶部导航栏检测到已登录账号信息",
+            "account_name": account_name,
+        }
 
-    return {"logged_in": False, "reason": "未检测到有效立创商城登录 Cookie"}
+    return {"logged_in": False, "reason": "未检测到有效立创商城登录 Cookie", "account_name": ""}
 
 
 class LCSCBrowserExecutor:
@@ -243,10 +270,12 @@ class LCSCBrowserExecutor:
         browser_data_dir: Path,
         headless: bool = False,
         request_delay_sec: float = 1.0,
+        account_id: str = "default",
     ) -> None:
         self.browser_data_dir = browser_data_dir
         self.headless = headless
         self.request_delay_sec = max(0.0, request_delay_sec)
+        self.account_id = account_id
         self._lock = asyncio.Lock()
 
     async def _throttled_sleep(self) -> None:
@@ -284,14 +313,84 @@ class LCSCBrowserExecutor:
     def _login_guidance(self, used_virtual_display: bool) -> str:
         if used_virtual_display or self.headless:
             return (
-                f"当前浏览器运行在无桌面/虚拟显示环境（目录：{self.browser_data_dir}）。"
-                "请在带有图形界面的桌面环境以 LCSC_HEADLESS=false 打开登录页扫码登录立创商城，"
-                "或将本地已登录的 .browser_data 目录同步至当前工作目录后重试。"
+                f"当前浏览器运行在无桌面/虚拟显示环境（账号：{self.account_id}，目录：{self.browser_data_dir}）。"
+                f"可通过 import_account_cookies(account={self.account_id!r}, cookies_json=...) 导入该账号的浏览器 Cookie，"
+                "或在桌面环境扫码登录后将对应目录同步至服务器。"
             )
         return (
-            f"请调用 check_browser_session(open_login_page=True, wait_seconds=120) "
+            f"请调用 check_browser_session(account={self.account_id!r}, open_login_page=True, wait_seconds=120) "
             f"在弹出的浏览器窗口中完成立创商城登录（登录态将自动保存至 {self.browser_data_dir}）。"
         )
+
+    async def import_cookies(
+        self,
+        cookies: list[dict[str, Any]],
+        *,
+        verify_login: bool = True,
+    ) -> dict[str, Any]:
+        """向当前账号的持久化浏览器上下文导入 Cookie，并可选立即验证立创商城登录态。"""
+        domains = sorted({str(c.get("domain") or "") for c in cookies if c.get("domain")})
+        async with self._open_context() as (ctx, page, used_vdisp):
+            await ctx.add_cookies(cookies)  # type: ignore[arg-type]
+
+            if not verify_login:
+                return {
+                    "status": "imported",
+                    "logged_in": None,
+                    "imported_count": len(cookies),
+                    "domains": domains,
+                    "used_virtual_display": used_vdisp,
+                    "browser_data_dir": str(self.browser_data_dir),
+                    "account_name": "",
+                    "message": f"已向账号 {self.account_id} 导入 {len(cookies)} 条 Cookie（未执行在线验证）。",
+                }
+
+            await page.goto(
+                COUPON_CENTER_PAGE_URL,
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            await _wait_for_sso_ready(ctx, page)
+
+            captcha_reason = await detect_captcha_gate(page)
+            if captcha_reason:
+                return {
+                    "status": "needs_manual_verification",
+                    "logged_in": False,
+                    "imported_count": len(cookies),
+                    "domains": domains,
+                    "used_virtual_display": used_vdisp,
+                    "browser_data_dir": str(self.browser_data_dir),
+                    "account_name": "",
+                    "message": (
+                        f"已导入 {len(cookies)} 条 Cookie，但验证登录态时{captcha_reason}，"
+                        "已按安全规范停止自动操作。"
+                    ),
+                }
+
+            state = await inspect_page_login_state(page)
+            logged_in = bool(state.get("logged_in"))
+            account_name = str(state.get("account_name") or "")
+            return {
+                "status": "logged_in" if logged_in else "not_logged_in",
+                "logged_in": logged_in,
+                "imported_count": len(cookies),
+                "domains": domains,
+                "used_virtual_display": used_vdisp,
+                "browser_data_dir": str(self.browser_data_dir),
+                "account_name": account_name,
+                "reason": state.get("reason", ""),
+                "message": (
+                    f"已成功为账号 {self.account_id} 导入 {len(cookies)} 条 Cookie，立创商城登录态验证有效"
+                    + (f"（账号标识：{account_name}）" if account_name else "")
+                    + "。"
+                    if logged_in
+                    else (
+                        f"已导入 {len(cookies)} 条 Cookie，但立创商城仍显示未登录（{state.get('reason', '')}）。"
+                        "请确认同时导出了 szlcsc.com 与 passport.jlc.com / .jlc.com 域名下的有效登录 Cookie。"
+                    )
+                ),
+            }
 
     async def check_session(
         self,
@@ -323,6 +422,7 @@ class LCSCBrowserExecutor:
                 return {
                     "status": "logged_in",
                     "logged_in": True,
+                    "account_name": str(state.get("account_name") or ""),
                     "used_virtual_display": used_vdisp,
                     "browser_data_dir": str(self.browser_data_dir),
                     "message": "立创商城持久化登录态有效，可直接执行自动领券与批量加购。",
@@ -341,6 +441,7 @@ class LCSCBrowserExecutor:
                                 return {
                                     "status": "logged_in",
                                     "logged_in": True,
+                                    "account_name": str(recheck.get("account_name") or ""),
                                     "used_virtual_display": used_vdisp,
                                     "browser_data_dir": str(self.browser_data_dir),
                                     "message": "人工登录已完成，登录态已持久化保存。",
