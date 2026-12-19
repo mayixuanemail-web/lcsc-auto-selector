@@ -8,9 +8,19 @@ from mcp.server.fastmcp import FastMCP
 
 from lcsc_mcp.client import LCSCClient
 from lcsc_mcp.models import ComponentCandidate
-from lcsc_mcp.optimizer import rank_multi_brand_plans
+from lcsc_mcp.optimizer import build_multi_brand_portfolio, rank_multi_brand_plans
 
-mcp = FastMCP("lcsc-auto-selector")
+mcp = FastMCP(
+    "lcsc-auto-selector",
+    instructions=(
+        "立创商城（szlcsc.com）自动元器件选型、品牌样品券匹配、凑单精算与购物车自动化助手。"
+        "推荐选型流程：1) 可选调用 get_catalog_parameters 了解目标品类参数、封装标签及关联候选分类（candidate_catalogs）；"
+        "2) 调用 search_components 检索多厂家有券候选器件与无券低价基准；"
+        "3) 调用 calculate_coupon_plan 或 plan_multi_brand_order 精确计算凑单数量与券后成本；"
+        "若某高价值样品单价略低于该品牌满减券门槛，可调用 find_coupon_filler_bundle 自动跨分类寻找同品牌极低价凑单品；"
+        "4) 经用户确认后调用 claim_coupons 领券并调用 add_to_cart 批量加购（最终结算由用户手动完成）。"
+    ),
+)
 client = LCSCClient()
 
 
@@ -18,13 +28,49 @@ client = LCSCClient()
 async def list_sample_coupons(
     brand_keyword: str | None = None,
     exclude_new_user: bool = True,
+    min_discount_rate: float = 0.0,
+    max_net_pay: float | None = None,
+    exclude_plus_and_student: bool = True,
+    limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """查询立创商城当前可用的品牌样品券与满减优惠券。"""
+    """查询立创商城当前可用的品牌样品券与满减优惠券。
+
+    Args:
+        brand_keyword: 可选品牌名称或 ID 过滤词（如 "微硕"、"UMW"）。
+        exclude_new_user: 是否排除商城新人券与品牌首单新人券，默认 True。
+        min_discount_rate: 最低理论折扣率（0.0~1.0，例如 0.85 可筛选满16减15/满21减20等高折样品券）。
+        max_net_pay: 满门槛后最低实付上限（元，例如设为 15.0 仅保留小额样品券）。
+        exclude_plus_and_student: 是否排除 PLUS 会员专享与学生认证专享券，默认 True。
+        limit: 返回条数上限，默认 50。
+    """
     coupons = await client.fetch_public_coupons(
         brand_keyword=brand_keyword,
         exclude_new_user=exclude_new_user,
+        min_discount_rate=min_discount_rate,
+        max_net_pay=max_net_pay,
+        exclude_plus_and_student=exclude_plus_and_student,
     )
-    return [c.model_dump() for c in coupons]
+    safe_limit = max(1, min(int(limit or 50), 300))
+    return [c.model_dump() for c in coupons[:safe_limit]]
+
+
+@mcp.tool()
+async def get_catalog_parameters(
+    keyword: str,
+    catalog_id: int | None = None,
+    param_filters: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """查询立创商城某元器件品类的可筛选电气参数定义、封装分布（含最小体积封装 `smallest_packages`）及可用样品券品牌。
+
+    在进行高精度参数筛选（如按耐压、电流、导通内阻、感值、容值筛选）前调用本工具，
+    可获取准确的 `catalog_id`、关联候选分类 `candidate_catalogs`、标准封装标签及 `param_filters` 参数名称与单位。
+    当需求包含“体积尽可能小”等约束时，可传入 `param_filters` 直接查看满足电气条件后的最小可行封装列表。
+    """
+    return await client.inspect_catalog_parameters(
+        keyword=keyword,
+        catalog_id=catalog_id,
+        param_filters=param_filters,
+    )
 
 
 @mcp.tool()
@@ -34,14 +80,35 @@ async def search_components(
     in_stock_only: bool = True,
     prefer_coupon_brands: bool = True,
     limit: int = 20,
+    catalog_id: int | None = None,
+    param_filters: dict[str, str] | None = None,
+    brand_keyword: str | None = None,
+    diversify_brands: bool = True,
 ) -> list[dict[str, Any]]:
-    """检索立创商城元器件，优先返回有可用样品券的厂家与现货型号。"""
+    """检索立创商城候选元器件，自动匹配品牌样品券并补全阶梯价与关键电气参数。
+
+    Args:
+        keyword: 品类关键词、型号或立创商品编号（如 "MOSFET"、"N沟道 60V 30A"、"C369599"）。
+        packages: 期望封装列表（支持自动展开别名，如 ["TO-252", "PDFN5x6"] 会自动覆盖 DFN-8(5x6)）。
+        in_stock_only: 是否仅检索现货型号，默认 True。
+        prefer_coupon_brands: 是否优先返回有可用样品券的厂家并附带无券最低价对照型号，默认 True。
+        limit: 返回候选 SKU 数量上限（1~60），默认 20。
+        catalog_id: 可选指定分类 ID（如场效应管为 381）。
+        param_filters: 可选结构化电气参数筛选字典，支持离散值、区间及单边比较（自动换算单位），
+            例如 `{"类型": "N沟道", "漏源电压": ">=60V", "连续漏极电流": ">=30A", "导通电阻": "<=15mΩ"}`。
+        brand_keyword: 可选限定特定品牌关键词。
+        diversify_brands: 开启后在多个有券厂家之间均衡采样，便于跨厂家分单凑券，默认 True。
+    """
     candidates = await client.search_components(
         keyword=keyword,
         packages=packages,
         in_stock_only=in_stock_only,
         prefer_coupon_brands=prefer_coupon_brands,
         limit=limit,
+        catalog_id=catalog_id,
+        param_filters=param_filters,
+        brand_keyword=brand_keyword,
+        diversify_brands=diversify_brands,
     )
     return [c.model_dump() for c in candidates]
 
@@ -51,26 +118,121 @@ def calculate_coupon_plan(
     candidates: list[dict[str, Any]],
     desired_qty: int = 1,
     allow_quantity_bump: bool = True,
+    max_budget_overflow_ratio: float | None = None,
+    allow_cross_sku_bundle: bool = True,
+    filler_candidates: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """对多个候选元器件精确计算最优凑单数量、券后总价与折合单颗成本。"""
+    """对多个候选元器件精确计算最优凑单数量（支持同品牌跨 SKU 凑门槛）、券后总价与折合单颗成本（按单颗成本升序排列）。"""
     parsed = [ComponentCandidate.model_validate(item) for item in candidates]
+    parsed_fillers = (
+        [ComponentCandidate.model_validate(item) for item in filler_candidates]
+        if filler_candidates
+        else None
+    )
+    strategy = client.rules.coupon_strategy
+    overflow = (
+        strategy.max_budget_overflow_ratio
+        if max_budget_overflow_ratio is None
+        else max(0.0, max_budget_overflow_ratio)
+    )
     plans = rank_multi_brand_plans(
         candidates=parsed,
         desired_qty=desired_qty,
         allow_quantity_bump=allow_quantity_bump,
+        max_budget_overflow_ratio=overflow,
+        max_extra_spend=strategy.max_extra_spend,
+        allow_cross_sku_bundle=allow_cross_sku_bundle,
+        filler_candidates=parsed_fillers,
     )
     return [p.model_dump() for p in plans]
 
 
 @mcp.tool()
+def plan_multi_brand_order(
+    candidates: list[dict[str, Any]],
+    target_total_qty: int = 50,
+    per_brand_desired_qty: int = 1,
+    max_brands: int = 6,
+    allow_quantity_bump: bool = True,
+    max_budget_overflow_ratio: float | None = None,
+    allow_cross_sku_bundle: bool = True,
+    filler_candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """生成跨厂家分单凑券全局最优组合采购方案（每个有券品牌至多选 1 款最优型号凑 1 张样品券，且绝不贵于无券直买基准）。
+
+    直接输出组合总颗数、总抵扣额、券后总实付、综合单颗成本，以及可直接传给
+    `claim_coupons` 的 `coupon_ids_to_claim` 和可直接传给 `add_to_cart` 的 `cart_items`。
+    """
+    parsed = [ComponentCandidate.model_validate(item) for item in candidates]
+    parsed_fillers = (
+        [ComponentCandidate.model_validate(item) for item in filler_candidates]
+        if filler_candidates
+        else None
+    )
+    strategy = client.rules.coupon_strategy
+    overflow = (
+        strategy.max_budget_overflow_ratio
+        if max_budget_overflow_ratio is None
+        else max(0.0, max_budget_overflow_ratio)
+    )
+    portfolio = build_multi_brand_portfolio(
+        candidates=parsed,
+        target_total_qty=target_total_qty,
+        per_brand_desired_qty=per_brand_desired_qty,
+        max_brands=max_brands,
+        allow_quantity_bump=allow_quantity_bump,
+        max_budget_overflow_ratio=overflow,
+        max_extra_spend=strategy.max_extra_spend,
+        allow_cross_sku_bundle=allow_cross_sku_bundle,
+        filler_candidates=parsed_fillers,
+    )
+    return portfolio.model_dump()
+
+
+@mcp.tool()
+async def find_coupon_filler_bundle(
+    product_code: str,
+    desired_qty: int = 1,
+    coupon_id: str | None = None,
+    max_catalogs_to_scan: int = 5,
+) -> dict[str, Any]:
+    """针对单价略低于品牌样品券门槛的元器件，跨分类检索同品牌最便宜的现货凑单品并精算最优跨 SKU 凑券方案。
+
+    例如某蓝牙模块单价 ￥15.32~￥15.94，距同品牌满 16 减 15 样品券仅差几毛钱时，
+    本工具可自动寻找同品牌低价连接器/天线/被动器件凑满门槛，直接输出对比结论、`coupon_ids_to_claim` 与 `cart_items`。
+    """
+    return await client.find_brand_filler_bundle(
+        product_code=product_code,
+        desired_qty=desired_qty,
+        coupon_id=coupon_id,
+        max_catalogs_to_scan=max_catalogs_to_scan,
+    )
+
+
+@mcp.tool()
+async def check_browser_session(
+    open_login_page: bool = False,
+    wait_seconds: int = 0,
+) -> dict[str, Any]:
+    """检查本地持久化浏览器目录中的立创商城登录态；桌面有头模式下可选打开登录页等待人工扫码。"""
+    return await client.check_login_status(
+        open_login_page=open_login_page,
+        wait_seconds=wait_seconds,
+    )
+
+
+@mcp.tool()
 async def claim_coupons(coupon_ids: list[str]) -> list[dict[str, Any]]:
-    """复用本地浏览器登录态，自动领取指定 ID 的立创商城样品券。"""
+    """复用本地浏览器登录态，自动领取指定 ID、UUID 或品牌名称的立创商城样品券。"""
     return await client.claim_coupons(coupon_ids=coupon_ids)
 
 
 @mcp.tool()
 async def add_to_cart(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """将确认后的元器件列表（含 product_code 与 qty）批量加入立创商城购物车。"""
+    """将确认后的元器件列表（每项含 `product_code` 与 `qty`）批量加入立创商城购物车。
+
+    工具权限严格止步于加入购物车，返回加购回执与购物车链接，由用户在商城核对并手动结算。
+    """
     return await client.add_to_cart(items=items)
 
 

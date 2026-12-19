@@ -2,7 +2,7 @@
 
 基于 **Model Context Protocol (MCP)** 的立创商城（szlcsc.com）自动化元器件选型、样品券匹配、最优凑单与自动加购工具。
 
-将立创商城的检索、优惠券拉取、凑单精算与浏览器加购能力封装为标准 MCP Tools，直接接入支持 MCP 的大语言模型客户端（如 Claude Desktop、Cursor、Gemini CLI 等）。你可以直接用自然语言提出工程需求，例如：
+将立创商城的品类参数发现、商品检索、优惠券拉取、跨厂家凑单精算与持久化浏览器领券加购能力封装为标准 MCP Tools，直接接入支持 MCP 的大语言模型客户端（如 Claude Desktop、Cursor、Gemini CLI 等）。你可以直接用自然语言提出工程需求，例如：
 
 > “帮我找一批 60V 以上、30A、内阻尽量低、TO-252 或 PDFN5x6 封装的 N 沟道 MOS 管，对比各个有样品券的厂家，算好凑单数量后把划算的都加进购物车。”
 
@@ -11,42 +11,55 @@
 ## 架构分工
 
 - **大语言模型（MCP Client）**：解析模糊的工程选型需求（电压、电流、内阻、封装、多目标权衡），对候选厂家的电气参数做横向对比与筛选，并支持多轮追问。
-- **确定性计算层（Python / Pydantic）**：拉取公开样品券与商品阶梯价，精确计算每张满减券的最小凑单数量、券后总价与折合单价，杜绝 LLM 算数幻觉。
-- **浏览器执行层（Playwright 持久化上下文）**：复用本地浏览器登录态，安全完成敏感写操作（领取样品券、批量加入购物车），遇到验证码时支持有头模式人工接管。
+- **确定性检索与计算层（Python / HTTPX / Pydantic）**：
+  - 高速拉取公开品牌样品券（自动过滤运费券、新人/身份限制券及不匹配指定类目券）；
+  - 智能展开封装别名（如 `PDFN5x6` 自动覆盖 `DFN-8(5x6)`、`LFPAK56` 等）并构建带单位换算的参数范围筛选表达式（如 `<=15mΩ`、`>=60V`）；
+  - 结合 `splitRatio`（最小包装倍数）与阶梯价拐点，精确计算每张满减券的最小合法凑单数量、券后总价、折合单颗成本与多厂家组合分单清单，杜绝 LLM 算数幻觉。
+- **浏览器执行层（Playwright 持久化上下文 + 自动 Xvfb 托管）**：复用本地 `.browser_data` 登录态（自动等待嘉立创 CAS 通行证跨子域单点登录水合），安全完成敏感写操作（领取样品券、批量加入购物车）；Linux 无桌面环境下自动按需托管 `Xvfb` 虚拟显示器以规避 CDN 对 `HeadlessChrome` 的拦截；遇到安全滑块/验证码时严格停止自动操作并交由人工接管。
 
 ## MCP Tools 清单
 
 | Tool 名称 | 类型 | 功能说明 |
 | :--- | :--- | :--- |
-| `list_sample_coupons` | 只读 | 拉取并过滤立创商城当前可用的品牌样品券与满减券 |
-| `search_components` | 只读 | 按关键词、封装、现货与品牌条件检索候选元器件，并标注可用样品券 |
-| `calculate_coupon_plan` | 计算 | 结合阶梯价与满减门槛，计算单/多厂家最优凑单数量与券后单颗成本 |
-| `claim_coupons` | 写操作 | 复用 Playwright 登录态自动领取目标厂家的样品券 |
-| `add_to_cart` | 写操作 | 将最终确认的多厂家 SKU 与凑单数量批量加入立创商城购物车 |
+| `list_sample_coupons` | 只读 | 拉取并按品牌、折扣率、最低实付额过滤立创商城当前可用的品牌样品券与满减券 |
+| `get_catalog_parameters` | 只读 | 查询目标元器件品类的可筛选电气参数定义（含单位）、标准封装标签与有券品牌概览 |
+| `search_components` | 只读 | 按关键词、封装别名、结构化电气参数范围检索现货元器件，跨有券品牌均衡采样并补全规格参数与无券低价对照 |
+| `calculate_coupon_plan` | 计算 | 结合阶梯价、起订步长与满减门槛，计算各候选 SKU 的最优凑单数量与券后单颗成本 |
+| `plan_multi_brand_order` | 计算 | 生成跨厂家分单凑券全局最优组合清单（每品牌限用 1 张样品券，绝不贵于无券直买），直接输出待领券列表与待加购列表 |
+| `find_coupon_filler_bundle` | 只读/计算 | 针对单价略低于品牌样品券门槛的样品，跨分类检索同品牌极低价现货凑单品并精算跨 SKU 凑券方案 |
+| `check_browser_session` | 状态/引导 | 检查 `.browser_data` 中的立创商城登录态，桌面有头模式下支持打开登录页等待人工扫码 |
+| `claim_coupons` | 写操作 | 复用 Playwright 登录态自动领取目标优惠券（支持传入优惠券 ID、UUID 或品牌名称，自动幂等判重） |
+| `add_to_cart` | 写操作 | 自动对齐起订步长并将确认的多厂家 SKU 与凑单数量批量加入立创商城购物车（权限严格止步于加购） |
 
 ## 目录结构
 
 ```text
 lcsc-auto-selector/
 ├── docs/
-│   └── PRD.md                    # 产品需求文档、MCP 架构与开源参考资源
+│   └── PRD.md                      # 产品需求文档、MCP 架构与关键技术实现说明
 ├── config/
-│   └── rules.example.json        # 选型偏好与凑单策略示例配置
+│   └── rules.example.json          # 选型偏好与凑单策略示例配置
 ├── src/lcsc_mcp/
 │   ├── __init__.py
-│   ├── models.py                 # Pydantic 选型、优惠券与凑单数据模型
-│   ├── optimizer.py              # 确定性凑单与券后成本精算引擎
-│   ├── client.py                 # 立创商城只读接口与 Playwright 执行层骨架
-│   └── server.py                 # FastMCP Server 入口与 Tool 注册
+│   ├── config.py                   # 环境变量（.env）与规则配置（rules.json）加载器
+│   ├── models.py                   # Pydantic 选型、优惠券、分类参数与组合方案数据模型
+│   ├── coupons.py                  # 公开样品券解析、身份/类目过滤与品牌映射索引
+│   ├── search.py                   # 封装别名展开、带单位参数范围构建、阶梯价换算与多品牌均衡采样
+│   ├── optimizer.py                # 确定性跨阶梯凑单与多厂家分单组合精算引擎
+│   ├── browser.py                  # Playwright 持久化上下文、CAS 水合、自动 Xvfb 与领券/加购执行器
+│   ├── client.py                   # 立创商城 HTTPX 只读层与 Playwright 写操作统一客户端
+│   └── server.py                   # FastMCP Server 入口与 Tool 注册
 ├── tests/
-│   └── test_optimizer.py         # 凑单精算引擎单元测试
-├── .env.example                  # 本地环境与浏览器目录配置模板
-├── pyproject.toml                # Python 项目与依赖配置
-├── LICENSE                       # MIT 开源协议
+│   ├── test_optimizer.py           # 凑单与多厂家组合精算引擎单元测试
+│   ├── test_coupons_and_search.py  # 优惠券过滤、类目校验、封装展开与参数换算单元测试
+│   └── test_client_and_server.py   # 客户端 Mock 编排与真实 MCP stdio 协议握手联调测试
+├── .env.example                    # 本地环境与浏览器目录配置模板
+├── pyproject.toml                  # Python 项目与依赖配置
+├── LICENSE                         # MIT 开源协议
 └── README.md
 ```
 
-## 快速开始（开发环境）
+## 快速开始
 
 ```bash
 # 1. 创建虚拟环境并安装依赖
@@ -54,14 +67,15 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-# 2. 安装 Playwright Chromium 内核（后续用于领券与加购）
+# 2. 安装 Playwright Chromium 内核（用于领券与加购）
 playwright install chromium
 
-# 3. 复制环境变量模板
+# 3. 复制环境变量模板（Linux 无 GUI 服务器若已安装 Xvfb，保持 LCSC_HEADLESS=false 即可自动托管虚拟显示器）
 cp .env.example .env
 
-# 4. 运行单元测试
+# 4. 运行测试与代码检查
 pytest
+ruff check src tests
 
 # 5. 启动 MCP Server（stdio 模式）
 lcsc-mcp
@@ -73,9 +87,9 @@ lcsc-mcp
 {
   "mcpServers": {
     "lcsc-auto-selector": {
-      "command": "lcsc-mcp",
+      "command": "/path/to/lcsc-auto-selector/.venv/bin/lcsc-mcp",
       "env": {
-        "LCSC_BROWSER_DATA_DIR": "./.browser_data",
+        "LCSC_BROWSER_DATA_DIR": "/path/to/lcsc-auto-selector/.browser_data",
         "LCSC_HEADLESS": "false"
       }
     }
@@ -88,10 +102,10 @@ lcsc-mcp
 - [x] 完成核心需求对齐与仓库初始化
 - [x] 确定 **Python MCP Server + Playwright** 技术架构
 - [x] 初始化 FastMCP 工程脚手架、数据模型与凑单精算引擎（含单元测试）
-- [ ] 对接立创商城公开样品券拉取与品牌映射接口
-- [ ] 对接立创商城商品检索与参数/阶梯价解析
-- [ ] 实现 Playwright 持久化登录态管理、自动领券与批量加购
-- [ ] 端到端实测“自然语言采购多厂家优惠 MOS 管”场景
+- [x] 对接立创商城公开样品券拉取与品牌映射接口（支持指定类目与身份标签过滤）
+- [x] 对接立创商城商品检索与参数/阶梯价解析（支持封装别名展开、工程单位参数范围筛选与跨品牌采样）
+- [x] 实现 Playwright 持久化登录态管理（含 CAS SSO 水合等待与自动 `Xvfb`）、自动领券与批量加购
+- [x] 端到端实测“自然语言采购多厂家优惠 MOS 管”场景
 
 ## 开源协议
 
