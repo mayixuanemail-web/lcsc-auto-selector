@@ -104,6 +104,7 @@ async def get_catalog_parameters(
 async def search_components(
     keyword: str,
     packages: list[str] | None = None,
+    exclude_packages: list[str] | None = None,
     in_stock_only: bool = True,
     prefer_coupon_brands: bool = True,
     limit: int = 20,
@@ -115,20 +116,23 @@ async def search_components(
     """检索立创商城候选元器件，自动匹配品牌样品券并补全阶梯价与关键电气参数。
 
     Args:
-        keyword: 品类关键词、型号或立创商品编号（如 "MOSFET"、"N沟道 60V 30A"、"C369599"）。
-        packages: 期望封装列表（支持自动展开别名，如 ["TO-252", "PDFN5x6"] 会自动覆盖 DFN-8(5x6)）。
+        keyword: 品类关键词、型号或立创商品编号（如 "MOSFET"、"内置IC RGB灯珠"、"C369599"）。
+        packages: 期望封装列表（支持自动展开别名与公制/英制尺寸，如 ["TO-252", "PDFN5x6"] 或 ["2020", "1615", "3535"]）。
+        exclude_packages: 需排除的封装列表（支持别名与尺寸展开，如 ["5050", "插件"] 自动排除 SMD5050-4P/6P、5x5mm、5.4x5mm 及带 5050 的泛型 SMD 型号）。
         in_stock_only: 是否仅检索现货型号，默认 True。
         prefer_coupon_brands: 是否优先返回有可用样品券的厂家并附带无券最低价对照型号，默认 True。
         limit: 返回候选 SKU 数量上限（1~60），默认 20。
-        catalog_id: 可选指定分类 ID（如场效应管为 381）。
+        catalog_id: 可选指定分类 ID（如场效应管为 381、内置IC RGB LED 为 13484）。
         param_filters: 可选结构化电气参数筛选字典，支持离散值、区间及单边比较（自动换算单位），
-            例如 `{"类型": "N沟道", "漏源电压": ">=60V", "连续漏极电流": ">=30A", "导通电阻": "<=15mΩ"}`。
+            例如 `{"类型": "N沟道", "漏源电压": ">=60V", "连续漏极电流": ">=30A", "导通电阻": "<=15mΩ"}`
+            或 `{"长度": "<=4mm", "宽度": "<=4mm"}`。
         brand_keyword: 可选限定特定品牌关键词。
         diversify_brands: 开启后在多个有券厂家之间均衡采样，便于跨厂家分单凑券，默认 True。
     """
     candidates = await client.search_components(
         keyword=keyword,
         packages=packages,
+        exclude_packages=exclude_packages,
         in_stock_only=in_stock_only,
         prefer_coupon_brands=prefer_coupon_brands,
         limit=limit,

@@ -33,12 +33,15 @@ from lcsc_mcp.optimizer import (
 from lcsc_mcp.search import (
     build_param_expression,
     estimate_package_footprint_mm2,
+    expand_excluded_package_standards,
     expand_package_standards,
     extract_product_codes,
     infer_fallback_catalog_id,
+    matches_excluded_packages,
     parse_catalog_parameters,
     parse_component_record,
     rank_search_catalogs,
+    resolve_priority_catalog_hint,
     select_diverse_candidates,
 )
 
@@ -80,21 +83,45 @@ _GENERIC_CATEGORY_STRIP_WORDS: tuple[str, ...] = (
     "三极管",
     "bjt",
     "线性稳压器",
+    "灯珠",
+    "rgb灯珠",
+    "内置ic",
+    "幻彩",
+    "幻彩灯珠",
+    "幻彩led",
+    "幻彩rgb",
+    "幻彩rgb灯珠",
+    "全彩",
+    "全彩灯珠",
+    "全彩led",
+    "可寻址",
+    "可寻址rgb",
+    "可编程",
+    "可编程rgb",
+    "发光二极管",
+)
+
+_LED_COMPOUND_STRIP_RE = re.compile(
+    r"(?:内置ic|发光二极管|可寻址|可编程|幻彩|全彩|灯珠|rgb|led|[的()（）])+",
+    re.IGNORECASE,
 )
 
 
 def _clean_keyword_for_catalog(keyword: str, catalog_name: str = "") -> str:
-    """当已锁定具体分类 ID（如 381 场效应管(MOSFET)）后，剔除纯品类词，保留规格/型号特征词。"""
+    """当已锁定具体分类 ID（如 381 场效应管(MOSFET) 或 13484 RGB LED(内置IC)）后，剔除纯品类词，保留规格/型号特征词。"""
     tokens = [t for t in re.split(r"\s+", (keyword or "").strip()) if t]
     if not tokens:
         return ""
     cat_low = (catalog_name or "").lower()
+    is_led_cat = any(w in cat_low for w in ("rgb", "led", "发光二极管"))
     kept: list[str] = []
     for tok in tokens:
         t_low = tok.lower()
         if t_low in _GENERIC_CATEGORY_STRIP_WORDS:
             continue
         if cat_low and len(t_low) >= 2 and t_low in cat_low:
+            continue
+        if is_led_cat and not _LED_COMPOUND_STRIP_RE.sub("", t_low).strip():
             continue
         kept.append(tok)
     return " ".join(kept).strip()
@@ -257,6 +284,8 @@ class LCSCClient:
     ) -> list[dict[str, Any]]:
         """通过全局搜索的相关性商品与类目聚合结果，返回按相关性排序的候选分类列表。"""
         clean_kw = (keyword or "").strip()
+        priority_hint = resolve_priority_catalog_hint(clean_kw)
+        ranked: list[dict[str, Any]] = []
         if clean_kw:
             with contextlib.suppress(httpx.HTTPError, ValueError, RuntimeError):
                 res = await self._mobile_get(
@@ -274,8 +303,20 @@ class LCSCClient:
                     res.get("groupCatalog"),
                     res.get("productList"),
                 )
-                if ranked:
-                    return ranked
+
+        if priority_hint is not None:
+            hint_cid, hint_name = priority_hint
+            existing = next((c for c in ranked if int(c["catalog_id"]) == hint_cid), None)
+            rest = [c for c in ranked if int(c["catalog_id"]) != hint_cid]
+            promoted = existing or {
+                "catalog_id": hint_cid,
+                "catalog_name": hint_name,
+                "in_stock_count": 0,
+            }
+            return [promoted, *rest]
+
+        if ranked:
+            return ranked
 
         fallback_id = infer_fallback_catalog_id(clean_kw)
         if fallback_id is not None:
@@ -338,6 +379,13 @@ class LCSCClient:
             plist = list_res.get("productList") or []
             if plist:
                 cat_name = str(plist[0].get("catalogName") or "")
+        if (
+            candidate_catalogs
+            and int(candidate_catalogs[0].get("catalog_id") or -1) == resolved_cid
+            and int(candidate_catalogs[0].get("in_stock_count") or 0) == 0
+            and int(list_res.get("total") or 0) > 0
+        ):
+            candidate_catalogs[0]["in_stock_count"] = int(list_res.get("total") or 0)
 
         raw_param_list = list_res.get("paramList")
         params = parse_catalog_parameters(raw_param_list)
@@ -500,6 +548,7 @@ class LCSCClient:
         self,
         keyword: str,
         packages: list[str] | None = None,
+        exclude_packages: list[str] | None = None,
         in_stock_only: bool = True,
         prefer_coupon_brands: bool = True,
         limit: int = 20,
@@ -509,7 +558,7 @@ class LCSCClient:
         diversify_brands: bool = True,
         enrich_specs: bool = True,
     ) -> list[ComponentCandidate]:
-        """按关键词、封装与可选结构化参数检索候选元器件，关联品牌样品券并补全电气参数。"""
+        """按关键词、封装（含白名单/排除名单）与可选结构化参数检索候选元器件，关联品牌样品券并补全电气参数。"""
         safe_limit = max(1, min(int(limit or 20), 60))
         coupons = await self.fetch_public_coupons(exclude_new_user=True)
         coupon_index = BrandCouponIndex(coupons)
@@ -571,9 +620,25 @@ class LCSCClient:
                 },
             )
 
-        expanded_stds = expand_package_standards(packages, discovery.get("groupStandard"))
+        excluded_stds = expand_excluded_package_standards(
+            exclude_packages, discovery.get("groupStandard")
+        )
+        expanded_stds = expand_package_standards(
+            packages, discovery.get("groupStandard"), max_expanded=24
+        )
+        if excluded_stds and expanded_stds:
+            expanded_stds = [s for s in expanded_stds if s.upper() not in excluded_stds]
         standard_filter = "$".join(expanded_stds) if expanded_stds else None
         param_expr = build_param_expression(param_filters, discovery.get("paramList")) or None
+
+        def _accept_candidate(cand: ComponentCandidate | None) -> bool:
+            if cand is None:
+                return False
+            if in_stock_only and cand.stock <= 0:
+                return False
+            return not (
+                exclude_packages and matches_excluded_packages(cand, exclude_packages, excluded_stds)
+            )
 
         # 如果带上了封装或参数过滤，重新刷新一次该过滤条件下的品牌聚合列表，以便精准定位有货的有券品牌
         base_query_params: dict[str, Any] = {
@@ -609,8 +674,7 @@ class LCSCClient:
         baseline_pool = [
             cand
             for raw in (baseline_res.get("productList") or [])
-            if (cand := parse_component_record(raw, coupon_index=coupon_index)) is not None
-            and (not in_stock_only or cand.stock > 0)
+            if _accept_candidate(cand := parse_component_record(raw, coupon_index=coupon_index))
         ]
 
         coupon_pool: list[ComponentCandidate] = [c for c in baseline_pool if c.available_coupons]
@@ -647,28 +711,28 @@ class LCSCClient:
                 cpn_res = await self._mobile_get(CATALOG_PRODUCT_LIST_API_URL, params=cpn_params)
                 for raw in cpn_res.get("productList") or []:
                     cand = parse_component_record(raw, coupon_index=coupon_index)
-                    if (
-                        cand is not None
-                        and cand.available_coupons
-                        and (not in_stock_only or cand.stock > 0)
-                    ):
+                    if _accept_candidate(cand) and cand is not None and cand.available_coupons:
                         coupon_pool.append(cand)
 
-                # 防单品牌刷屏饿死其他有券厂家：当某大户品牌塞满单页导致其他有券品牌缺失时，并发补充拉取头部缺失品牌
+                # 防单品牌刷屏饿死其他有券厂家：仅统计 sample_bids 内部的已覆盖品牌，避免低折大额券品牌占位误判
                 if diversify_brands and len(sample_bids) > 1:
-                    covered_bids = {c.brand_id for c in coupon_pool if c.brand_id}
+                    sample_bid_set = set(sample_bids)
+                    covered_bids = {
+                        c.brand_id for c in coupon_pool if c.brand_id in sample_bid_set
+                    }
                     target_brand_coverage = min(len(sample_bids), max(8, min(safe_limit, 12)))
                     if len(covered_bids) < target_brand_coverage:
                         missing_bids = [
                             bid for bid in sample_bids if bid not in covered_bids
                         ][: target_brand_coverage - len(covered_bids)]
                         sem = asyncio.Semaphore(4)
+                        backfill_page_size = 15 if exclude_packages else 6
 
                         async def _fetch_single_brand(bid: str) -> list[ComponentCandidate]:
                             async with sem:
                                 single_params = dict(base_query_params)
                                 single_params["brand"] = bid
-                                single_params["pageSize"] = 4
+                                single_params["pageSize"] = backfill_page_size
                                 single_params["sort"] = 1
                                 try:
                                     b_res = await self._mobile_get(
@@ -683,9 +747,9 @@ class LCSCClient:
                                         raw_b, coupon_index=coupon_index
                                     )
                                     if (
-                                        cand_b is not None
+                                        _accept_candidate(cand_b)
+                                        and cand_b is not None
                                         and cand_b.available_coupons
-                                        and (not in_stock_only or cand_b.stock > 0)
                                     ):
                                         out.append(cand_b)
                                 return out
@@ -709,6 +773,12 @@ class LCSCClient:
 
         if enrich_specs and selected:
             await self._enrich_candidate_specs(selected)
+            if exclude_packages:
+                selected = [
+                    c
+                    for c in selected
+                    if not matches_excluded_packages(c, exclude_packages, excluded_stds)
+                ]
 
         return selected
 

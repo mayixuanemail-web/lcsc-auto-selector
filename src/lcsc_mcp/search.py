@@ -17,6 +17,8 @@ from lcsc_mcp.models import (
 
 # 常见元器件品类关键词到立创 catalogId 的快捷兜底映射（当全文检索遇到纯泛词或复杂组合词时兜底）
 COMMON_CATEGORY_HINTS: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("内置ic", "幻彩灯珠", "幻彩led", "ws2812", "sk6812"), 13484),
+    (("rgb灯珠", "rgb led", "全彩灯珠"), 13483),
     (("mosfet", "mos管", "场效应管", "n沟道", "p沟道"), 381),
     (("wifi模块", "wi-fi模块"), 939),
     (("蓝牙模块", "ble模块"), 11225),
@@ -39,8 +41,14 @@ _SMD_DIM_RE = re.compile(
     r"(?:^|[,(\s-])(\d+(?:\.\d+)?)\s*[xX\*×]\s*(\d+(?:\.\d+)?)(?:\s*[xX\*×]\s*\d+(?:\.\d+)?)?\s*(?:mm)?(?=$|[\s,)\-]|$)",
     re.IGNORECASE,
 )
+_SMD_4DIGIT_RE = re.compile(
+    r"^(?:SMD|PLCC)[-_]?(\d{2})(\d{2})(?:[-_]\d+P?|\b)",
+    re.IGNORECASE,
+)
+_BARE_METRIC_4DIGIT_RE = re.compile(r"^(\d{2})(\d{2})$")
+_MM_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm", re.IGNORECASE)
 
-# 常见被动器件 / 一体成型电感 4 位代码（英制 <-> 公制）及对应物理尺寸 (mm)
+# 常见被动器件 / 一体成型电感 / LED 英制 4 位代码及对应物理尺寸 (mm)
 _IMPERIAL_CHIP_DIMS_MM: dict[str, tuple[float, float]] = {
     "01005": (0.4, 0.2),
     "0201": (0.6, 0.3),
@@ -48,6 +56,7 @@ _IMPERIAL_CHIP_DIMS_MM: dict[str, tuple[float, float]] = {
     "0603": (1.6, 0.8),
     "0805": (2.0, 1.25),
     "0806": (2.0, 1.6),
+    "0807": (2.0, 1.8),
     "1008": (2.5, 2.0),
     "1206": (3.2, 1.6),
     "1210": (3.2, 2.5),
@@ -101,8 +110,54 @@ def extract_product_codes(text: str) -> list[str]:
     return list(dict.fromkeys(codes)) if not stripped else []
 
 
+def resolve_priority_catalog_hint(keyword: str) -> tuple[int, str] | None:
+    """识别立创全文搜索容易路由偏差的高置信度细分品类（如含“灯珠”或“内置IC RGB LED”时易误归入 528 普通发光二极管）。"""
+    low = (keyword or "").strip().lower()
+    if not low:
+        return None
+    compact = re.sub(r"[\s_\-/+,，、;；|()（）的]+", "", low)
+    if not compact:
+        return None
+
+    # 排除明确寻找驱动芯片/控制器/灯带/模组的查询
+    if any(ex in compact for ex in ("驱动", "控制器", "灯带", "灯条", "模组", "模块")):
+        return None
+
+    has_builtin_ic = "内置ic" in compact
+    has_led_or_rgb = any(
+        tok in compact for tok in ("rgb", "led", "灯珠", "全彩", "幻彩", "三色", "发光二极管")
+    )
+    if (has_builtin_ic and has_led_or_rgb) or any(
+        tok in compact
+        for tok in (
+            "幻彩灯珠",
+            "幻彩rgb",
+            "幻彩led",
+            "可寻址rgb",
+            "可寻址led",
+            "可编程rgb",
+            "ws2812",
+            "ws2813",
+            "ws2815",
+            "ws2816",
+            "sk6812",
+            "sk6805",
+            "apa102",
+        )
+    ):
+        return (13484, "RGB LED(内置IC)")
+
+    if any(tok in compact for tok in ("rgb灯珠", "全彩灯珠", "全彩led")):
+        return (13483, "RGB LED")
+
+    return None
+
+
 def infer_fallback_catalog_id(keyword: str) -> int | None:
     """从关键词中推断常见元器件大类 ID（仅作为搜索接口未返回 groupCatalog 时的兜底）。"""
+    priority = resolve_priority_catalog_hint(keyword)
+    if priority is not None:
+        return priority[0]
     low = (keyword or "").lower()
     for aliases, cid in COMMON_CATEGORY_HINTS:
         if any(a in low for a in aliases):
@@ -215,20 +270,42 @@ def _extract_dfn_dims(pkg: str) -> tuple[str, str] | None:
 
 
 def _extract_smd_dims_mm(label: str) -> tuple[float, float] | None:
-    """从 SMD,2.5x2mm / 4.1x4.1mm / DFN-8(5x6) 等封装标签中提取 (长, 宽) 物理毫米尺寸。"""
+    """从 SMD,2.5x2mm / 4.1x4.1mm / SMD5050-4P / SMD2020-4P / 3535 等封装标签中提取 (长, 宽) 物理毫米尺寸。"""
     s = (label or "").strip()
     if not s:
         return None
     m = _SMD_DIM_RE.search(s)
-    if not m:
-        return None
-    try:
-        w, h = float(m.group(1)), float(m.group(2))
-    except ValueError:
-        return None
-    if w <= 0 or h <= 0 or w > 100 or h > 100:
-        return None
-    return (w, h)
+    if m:
+        try:
+            w, h = float(m.group(1)), float(m.group(2))
+        except ValueError:
+            return None
+        if 0 < w <= 100 and 0 < h <= 100:
+            return (w, h)
+
+    # 识别 LED / SMD 公制 4 位封装标签，如 SMD5050-4P (5.0x5.0mm)、SMD3535-6P (3.5x3.5mm)、SMD1615-4P (1.6x1.5mm)
+    m4 = _SMD_4DIGIT_RE.match(s)
+    if m4:
+        code4 = m4.group(1) + m4.group(2)
+        if code4 in _IMPERIAL_CHIP_DIMS_MM:
+            return _IMPERIAL_CHIP_DIMS_MM[code4]
+        if code4 in _METRIC_TO_IMPERIAL_CHIP:
+            return _METRIC_TO_IMPERIAL_CHIP[code4][1]
+        d1, d2 = int(m4.group(1)), int(m4.group(2))
+        if d1 >= 10 and d2 >= 10:
+            return (d1 / 10.0, d2 / 10.0)
+
+    # 识别裸公制 4 位 LED 封装码，如 5050、3535、3528、2835、2020、1615、1515、1010、2427、4020
+    # （排除已归属英制或公制被动器件映射表的 0603/0805/1206/1210/2016/2520 等编码）
+    s_up = s.upper()
+    if s_up not in _IMPERIAL_CHIP_DIMS_MM and s_up not in _METRIC_TO_IMPERIAL_CHIP:
+        mb = _BARE_METRIC_4DIGIT_RE.match(s_up)
+        if mb:
+            d1, d2 = int(mb.group(1)), int(mb.group(2))
+            if d1 >= 10 and d2 >= 10:
+                return (d1 / 10.0, d2 / 10.0)
+
+    return None
 
 
 def _dims_match(a: tuple[float, float], b: tuple[float, float], tol: float = 0.11) -> bool:
@@ -238,18 +315,30 @@ def _dims_match(a: tuple[float, float], b: tuple[float, float], tol: float = 0.1
     return abs(a_s[0] - b_s[0]) <= tol and abs(a_s[1] - b_s[1]) <= tol
 
 
-def estimate_package_footprint_mm2(label: str) -> float | None:
-    """估算立创封装标签的 PCB 占板面积（mm²），用于“体积尽可能小”选型时快速发现最小封装。"""
+def _dims_match_for_exclusion(req_dims: tuple[float, float], lbl_dims: tuple[float, float]) -> bool:
+    """排除封装时的尺寸匹配：额外兼容 5050 等大尺寸 SMD 因引脚外伸导致的 5.4x5mm 标注。"""
+    if _dims_match(req_dims, lbl_dims):
+        return True
+    a_s = (max(req_dims), min(req_dims))
+    b_s = (max(lbl_dims), min(lbl_dims))
+    return a_s[1] >= 4.5 and abs(a_s[1] - b_s[1]) <= 0.15 and abs(a_s[0] - b_s[0]) <= 0.45
+
+
+def _package_dims_mm(label: str) -> tuple[float, float] | None:
+    """综合英制/公制被动编码与 SMD 尺寸提取任意封装标签的物理毫米尺寸。"""
     s = (label or "").strip().upper()
     if not s:
         return None
     if s in _IMPERIAL_CHIP_DIMS_MM:
-        w, h = _IMPERIAL_CHIP_DIMS_MM[s]
-        return round(w * h, 3)
+        return _IMPERIAL_CHIP_DIMS_MM[s]
     if s in _METRIC_TO_IMPERIAL_CHIP:
-        w, h = _METRIC_TO_IMPERIAL_CHIP[s][1]
-        return round(w * h, 3)
-    dims = _extract_smd_dims_mm(s)
+        return _METRIC_TO_IMPERIAL_CHIP[s][1]
+    return _extract_smd_dims_mm(s)
+
+
+def estimate_package_footprint_mm2(label: str) -> float | None:
+    """估算立创封装标签的 PCB 占板面积（mm²），用于“体积尽可能小”选型时快速发现最小封装。"""
+    dims = _package_dims_mm(label)
     if dims is not None:
         return round(dims[0] * dims[1], 3)
     return None
@@ -349,17 +438,17 @@ def expand_package_standards(
                     matched.append((label, count))
                     continue
 
-            # SMD 毫米尺寸匹配（如 2520 / 1008 / 2.5x2mm -> SMD,2.5x2mm；4x4mm -> SMD,4x4mm / SMD,4.1x4.1mm）
+            # SMD 毫米尺寸匹配（如 2520 / 1008 / 2.5x2mm -> SMD,2.5x2mm；2020 -> SMD2020-4P / SMD,2x2mm；3535 -> SMD3535-4P）
             if smd_req_dims is not None and not any(
                 fam in lbl_up for fam in ("DFN", "PDFN", "LFPAK", "PPAK", "SON", "QFN", "WLCSP")
             ):
-                lbl_dims = _extract_smd_dims_mm(lbl_up)
+                lbl_dims = _package_dims_mm(lbl_up)
                 if lbl_dims is not None and _dims_match(smd_req_dims, lbl_dims):
                     matched.append((label, count))
                     continue
 
-            # 括号别名匹配，如 SOT-23 -> SOT-23(TO-236)（避免 SOT-23 误匹配 6 脚 SOT-23-6）
-            if lbl_up.startswith(req_up + "("):
+            # 括号或逗号尾缀别名匹配，如 SOT-23 -> SOT-23(TO-236)、插件 -> 插件,D=5mm（避免 SOT-23 误匹配 SOT-23-6）
+            if lbl_up.startswith((req_up + "(", req_up + ",")):
                 matched.append((label, count))
                 continue
 
@@ -394,6 +483,95 @@ def expand_package_standards(
         round_idx += 1
 
     return selected
+
+
+def expand_excluded_package_standards(
+    excluded_packages: list[str] | None,
+    group_standards: list[dict[str, Any]] | None,
+) -> set[str]:
+    """将用户希望排除的封装名（如 ["5050", "插件"]）展开为立创目录中全部应排除的标准标签集合。"""
+    if not excluded_packages:
+        return set()
+    clean_reqs = [p.strip() for p in excluded_packages if p and p.strip()]
+    if not clean_reqs:
+        return set()
+
+    excluded: set[str] = {
+        s.upper()
+        for s in expand_package_standards(clean_reqs, group_standards, max_expanded=128)
+    }
+    req_dims_list = [d for req in clean_reqs if (d := _package_dims_mm(req)) is not None]
+    for item in group_standards or []:
+        label = str(item.get("label") or "").strip()
+        if not label:
+            continue
+        lbl_up = label.upper()
+        if lbl_up in excluded:
+            continue
+        lbl_dims = _package_dims_mm(lbl_up)
+        if lbl_dims is not None and any(
+            _dims_match_for_exclusion(rd, lbl_dims) for rd in req_dims_list
+        ):
+            excluded.add(lbl_up)
+    return excluded
+
+
+def matches_excluded_packages(
+    candidate: ComponentCandidate,
+    excluded_packages: list[str] | None,
+    excluded_standards: set[str] | None = None,
+) -> bool:
+    """判断某个候选 SKU 是否命中用户的排除封装列表（覆盖具体封装标签、尺寸参数与泛型 SMD 型号兜底）。"""
+    if not excluded_packages:
+        return False
+    clean_reqs = [p.strip() for p in excluded_packages if p and p.strip()]
+    if not clean_reqs:
+        return False
+
+    pkg_raw = (candidate.package or "").strip()
+    pkg_up = pkg_raw.upper()
+    pkg_alnum = re.sub(r"[^A-Z0-9.]", "", pkg_up)
+
+    if excluded_standards and pkg_up in excluded_standards:
+        return True
+
+    # 从封装标签或详情参数（长度/宽度）提取物理毫米尺寸
+    cand_dims = _package_dims_mm(pkg_up)
+    if cand_dims is None and candidate.specs:
+        len_m = _MM_NUM_RE.search(str(candidate.specs.get("长度") or ""))
+        wid_m = _MM_NUM_RE.search(str(candidate.specs.get("宽度") or ""))
+        if len_m and wid_m:
+            try:
+                cand_dims = (float(len_m.group(1)), float(wid_m.group(1)))
+            except ValueError:
+                cand_dims = None
+
+    is_generic_pkg = pkg_up in ("", "-", "SMD")
+    model_and_name = f"{candidate.model} {candidate.name}".upper()
+
+    for req in clean_reqs:
+        req_up = req.upper()
+        req_alnum = re.sub(r"[^A-Z0-9.]", "", req_up)
+        if pkg_up == req_up or (req_alnum and pkg_alnum == req_alnum):
+            return True
+        if pkg_up.startswith((req_up + "(", req_up + ",")) or (
+            req_up.startswith("TO-") and pkg_up.startswith(req_up + "-")
+        ):
+            return True
+
+        req_dims = _package_dims_mm(req_up)
+        if req_dims is not None and cand_dims is not None and _dims_match_for_exclusion(req_dims, cand_dims):
+            return True
+
+        # 当立创封装仅标注为泛词 SMD / - 时，通过型号与简称拦截显式包含被排除封装的 SKU（如 XL-5050RGBW-2812B-HM）
+        if is_generic_pkg and req_alnum and len(req_alnum) >= 4:
+            if req_alnum.isdigit():
+                if re.search(rf"(?<!\d){re.escape(req_alnum)}(?!\d)", model_and_name):
+                    return True
+            elif req_up in model_and_name:
+                return True
+
+    return False
 
 
 def parse_catalog_parameters(raw_param_list: list[dict[str, Any]] | None) -> list[CatalogParameter]:
@@ -460,11 +638,11 @@ def _convert_value_with_unit(
     unit_conversions: dict[str, float],
     norm_unit: str | None = None,
 ) -> str:
-    """将带工程单位的数值（如 '15mΩ'、'60V'、'4.7μH'）转换为该参数 normUnit 下的纯数字字符串。"""
+    """将带工程单位的数值（如 '15mΩ'、'60V'、'4.7μH'、'800Kbit/s'）转换为该参数 normUnit 下的纯数字字符串。"""
     token = raw_token.strip()
     if not token:
         return token
-    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZμµΩ%\u2126]*)$", token)
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZμµΩ%/\u2126]*)$", token)
     if not m:
         return token
     num_val = float(m.group(1))
@@ -481,7 +659,10 @@ def _convert_value_with_unit(
                 break
     if factor is None:
         norm_clean = _normalize_unit_symbol(norm_unit or "")
-        if norm_clean and unit_str.lower() == norm_clean.lower() and unit_str[0] not in ("m", "M"):
+        if norm_clean and (
+            unit_str == norm_clean
+            or (unit_str.lower() == norm_clean.lower() and unit_str[0] not in ("m", "M"))
+        ):
             factor = 1.0
         else:
             # 相对 normUnit 做国际单位制前缀换算（如 normUnit='uH' 时 4.7uH -> 4.7，470nH -> 0.47，1mH -> 1000）

@@ -678,3 +678,198 @@ async def test_client_brand_starvation_backfill_and_filtered_smallest_packages()
         assert {"BrandA", "BrandB", "BrandC"}.issubset(brands_found)
     finally:
         await http_client.aclose()
+
+
+async def test_client_builtin_ic_rgb_search_exclude_5050_and_sample_brand_backfill() -> None:
+    """回归测试：内置IC RGB灯珠场景下纠正 528 误分类、支持 exclude_packages=['5050'] 且不因大额券品牌占位饿死小样品券品牌。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "activity.szlcsc.com/activity/coupon" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "result": {
+                        "couponModelVOListMap": {
+                            "2": [
+                                {
+                                    "couponId": 1001,
+                                    "uuid": "UUID_XL",
+                                    "couponName": "15元成兴光品牌商品券",
+                                    "couponAmount": 15.0,
+                                    "minOrderMoney": 16.0,
+                                    "brandIds": "12469",
+                                    "brandNames": "XINGLIGHT(成兴光)",
+                                    "couponType": "product",
+                                    "customerType": "all",
+                                },
+                                {
+                                    "couponId": 1002,
+                                    "uuid": "UUID_MH",
+                                    "couponName": "15元美华品牌商品券",
+                                    "couponAmount": 15.0,
+                                    "minOrderMoney": 16.0,
+                                    "brandIds": "11965",
+                                    "brandNames": "MEIHUA(美华)",
+                                    "couponType": "product",
+                                    "customerType": "all",
+                                },
+                                {
+                                    "couponId": 1003,
+                                    "uuid": "UUID_GG_BULK",
+                                    "couponName": "30元桂光光电品牌商品券",
+                                    "couponAmount": 30.0,
+                                    "minOrderMoney": 200.0,
+                                    "brandIds": "24911",
+                                    "brandNames": "Guiguang light(桂光光电)",
+                                    "couponType": "product",
+                                    "customerType": "all",
+                                },
+                            ]
+                        }
+                    },
+                },
+            )
+
+        if "so.szlcsc.com/phone/p/product/search" in url:
+            # 模拟立创搜索对“内置IC的rgb灯珠”仅返回 528 发光二极管/LED
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "result": {
+                        "groupCatalog": [{"label": "发光二极管/LED", "value": "528", "count": 7040}],
+                        "productList": [
+                            {"code": "C5356078", "catalogId": 528, "catalogName": "发光二极管/LED"}
+                        ],
+                    },
+                },
+            )
+
+        if "list.szlcsc.com/phone/p/product/list" in url:
+            q = request.url.params
+            assert q.get("catalog") == "13484", f"expected catalog 13484, got {q.get('catalog')}"
+            brand_param = q.get("brand", "")
+            if brand_param == "11965":
+                plist = [
+                    {
+                        "id": 3028831,
+                        "code": "C3028831",
+                        "catalogId": 13484,
+                        "catalogName": "RGB LED(内置IC)",
+                        "brandId": 11965,
+                        "brandName": "MEIHUA(美华)",
+                        "model": "MHP1515ICRGBDT",
+                        "standard": "SMD-4P,1.5x1.5mm",
+                        "splitRatio": 5,
+                        "totalStockNumber": 4500,
+                        "priceList": [{"startNumber": 1, "endNumber": -1, "price": 1.54}],
+                    }
+                ]
+            else:
+                # 合并查询仅返回成兴光(含5050、泛型SMD 5050和1615)与桂光光电(仅大额200-30券)，故意不包含美华
+                plist = [
+                    {
+                        "id": 22461793,
+                        "code": "C22461793",
+                        "catalogId": 13484,
+                        "catalogName": "RGB LED(内置IC)",
+                        "brandId": 12469,
+                        "brandName": "XINGLIGHT(成兴光)",
+                        "model": "XL-5050RGBC-2812B-S",
+                        "standard": "SMD5050-4P",
+                        "splitRatio": 20,
+                        "totalStockNumber": 100000,
+                        "priceList": [{"startNumber": 1, "endNumber": -1, "price": 0.20}],
+                    },
+                    {
+                        "id": 48586675,
+                        "code": "C48586675",
+                        "catalogId": 13484,
+                        "catalogName": "RGB LED(内置IC)",
+                        "brandId": 12469,
+                        "brandName": "XINGLIGHT(成兴光)",
+                        "model": "XL-5050RGBW-2812B-HM",
+                        "name": "5050幻彩雾状黑面",
+                        "standard": "SMD",
+                        "splitRatio": 10,
+                        "totalStockNumber": 9000,
+                        "priceList": [{"startNumber": 1, "endNumber": -1, "price": 0.42}],
+                    },
+                    {
+                        "id": 41413180,
+                        "code": "C41413180",
+                        "catalogId": 13484,
+                        "catalogName": "RGB LED(内置IC)",
+                        "brandId": 12469,
+                        "brandName": "XINGLIGHT(成兴光)",
+                        "model": "XL-1615RGBC-2812B-S",
+                        "standard": "SMD-4P,1.6x1.5mm",
+                        "splitRatio": 20,
+                        "totalStockNumber": 174020,
+                        "priceList": [{"startNumber": 1, "endNumber": -1, "price": 0.20}],
+                    },
+                    {
+                        "id": 51933366,
+                        "code": "C51933366",
+                        "catalogId": 13484,
+                        "catalogName": "RGB LED(内置IC)",
+                        "brandId": 24911,
+                        "brandName": "Guiguang light(桂光光电)",
+                        "model": "GL3528RGB01H-W",
+                        "standard": "SMD3528-4P",
+                        "splitRatio": 10,
+                        "totalStockNumber": 5000,
+                        "priceList": [{"startNumber": 1, "endNumber": -1, "price": 0.27}],
+                    },
+                ]
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "result": {
+                        "total": 327,
+                        "groupStandard": [
+                            {"label": "SMD5050-4P", "count": 41},
+                            {"label": "SMD-4P,1.6x1.5mm", "count": 7},
+                            {"label": "SMD-4P,1.5x1.5mm", "count": 3},
+                            {"label": "SMD3528-4P", "count": 11},
+                            {"label": "SMD", "count": 33},
+                        ],
+                        "groupBrand": [
+                            {"label": "XINGLIGHT(成兴光)", "value": "12469", "count": 44},
+                            {"label": "Guiguang light(桂光光电)", "value": "24911", "count": 21},
+                            {"label": "MEIHUA(美华)", "value": "11965", "count": 2},
+                        ],
+                        "paramList": [],
+                        "productList": plist,
+                    },
+                },
+            )
+
+        return httpx.Response(404, json={"code": 404, "msg": "not mocked"})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    lcsc = LCSCClient(http_client=http_client, browser_executor=FakeBrowserExecutor())  # type: ignore[arg-type]
+    try:
+        cat_info = await lcsc.inspect_catalog_parameters(keyword="内置IC的rgb灯珠")
+        assert cat_info["catalog_id"] == 13484
+        assert cat_info["catalog_name"] == "RGB LED(内置IC)"
+
+        cands = await lcsc.search_components(
+            keyword="内置IC的rgb灯珠",
+            exclude_packages=["5050"],
+            diversify_brands=True,
+            enrich_specs=False,
+            limit=10,
+        )
+        codes = {c.product_code for c in cands}
+        # 5050 标准封装与泛型 SMD 标注的 5050 型号都必须被过滤掉
+        assert "C22461793" not in codes
+        assert "C48586675" not in codes
+        # 成兴光 1615 与被回补的美华 1515 必须同时入选
+        assert "C41413180" in codes
+        assert "C3028831" in codes
+    finally:
+        await http_client.aclose()

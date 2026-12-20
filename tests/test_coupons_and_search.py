@@ -1,14 +1,17 @@
 """优惠券过滤索引、封装展开、参数范围构建与商品阶梯价解析单元测试。"""
 
 from lcsc_mcp.coupons import BrandCouponIndex, parse_and_filter_coupons
-from lcsc_mcp.models import CouponInfo
+from lcsc_mcp.models import ComponentCandidate, CouponInfo
 from lcsc_mcp.search import (
     build_param_expression,
     estimate_package_footprint_mm2,
+    expand_excluded_package_standards,
     expand_package_standards,
     extract_product_codes,
+    matches_excluded_packages,
     parse_component_record,
     rank_search_catalogs,
+    resolve_priority_catalog_hint,
 )
 
 
@@ -350,3 +353,104 @@ def test_build_param_expression_greek_mu_and_non_base_norm_unit() -> None:
         raw_params,
     )
     assert expr == "4.7~10@param_34827_n#range$0.1~10@param_cap_n#range"
+
+
+def test_priority_catalog_hint_for_builtin_ic_rgb_led() -> None:
+    """验证“内置IC RGB灯珠 / 幻彩灯珠 / 内置IC RGB LED”精准命中 13484，不被立创搜索误路由到 528 单色 LED。"""
+    for kw in (
+        "内置IC RGB灯珠",
+        "内置IC的rgb灯珠",
+        "内置IC RGB LED",
+        "RGB LED 内置IC",
+        "幻彩灯珠",
+        "幻彩RGB灯珠",
+        "可寻址RGB",
+        "WS2812B",
+    ):
+        hint = resolve_priority_catalog_hint(kw)
+        assert hint == (13484, "RGB LED(内置IC)"), f"unexpected hint for {kw!r}: {hint}"
+
+    assert resolve_priority_catalog_hint("RGB灯珠") == (13483, "RGB LED")
+    # LED 驱动芯片与普通单色贴片 LED 不应被误判为内置 IC RGB 灯珠
+    assert resolve_priority_catalog_hint("RGB LED驱动") is None
+    assert resolve_priority_catalog_hint("贴片LED") is None
+
+
+def test_expand_and_exclude_led_metric_packages_and_footprints() -> None:
+    """验证 LED 公制 4 位封装（SMD5050-4P/SMD2020-4P/SMD1615-4P/SMD3535-4P 等）的展开、面积估算与排除 5050。"""
+    group_standards = [
+        {"label": "SMD5050-4P", "count": 41},
+        {"label": "SMD5050-6P", "count": 33},
+        {"label": "SMD-4P,5.4x5mm", "count": 5},
+        {"label": "SMD-4P,5x5mm", "count": 2},
+        {"label": "SMD3535-4P", "count": 13},
+        {"label": "SMD3528-4P", "count": 11},
+        {"label": "SMD-4P,2x1.8mm", "count": 11},
+        {"label": "SMD-4P,1.6x1.5mm", "count": 7},
+        {"label": "SMD2020-4P", "count": 4},
+        {"label": "SMD,2x2mm", "count": 3},
+        {"label": "2020", "count": 2},
+        {"label": "SMD1615-4P", "count": 2},
+        {"label": "SMD1010-4P", "count": 2},
+        {"label": "SMD-4P,1x1mm", "count": 3},
+        {"label": "SMD", "count": 33},
+        {"label": "插件,D=5mm", "count": 1},
+    ]
+
+    expanded = expand_package_standards(["2020", "1615", "3535", "1010", "0807"], group_standards, max_expanded=24)
+    assert "SMD2020-4P" in expanded
+    assert "SMD,2x2mm" in expanded
+    assert "2020" in expanded
+    assert "SMD-4P,1.6x1.5mm" in expanded
+    assert "SMD1615-4P" in expanded
+    assert "SMD3535-4P" in expanded
+    assert "SMD-4P,1x1mm" in expanded
+    assert "SMD1010-4P" in expanded
+    assert "SMD-4P,2x1.8mm" in expanded
+    assert "SMD5050-4P" not in expanded
+
+    assert estimate_package_footprint_mm2("SMD1010-4P") == 1.0
+    assert estimate_package_footprint_mm2("SMD1615-4P") == 2.4
+    assert estimate_package_footprint_mm2("SMD2020-4P") == 4.0
+    assert estimate_package_footprint_mm2("SMD3535-4P") == 12.25
+    assert estimate_package_footprint_mm2("SMD5050-4P") == 25.0
+    assert estimate_package_footprint_mm2("2020") == 4.0
+
+    excluded_stds = expand_excluded_package_standards(["5050", "插件"], group_standards)
+    assert {"SMD5050-4P", "SMD5050-6P", "SMD-4P,5X5MM", "SMD-4P,5.4X5MM", "插件,D=5MM"}.issubset(
+        excluded_stds
+    )
+    assert "SMD2020-4P" not in excluded_stds
+    assert "SMD3535-4P" not in excluded_stds
+
+    generic_5050 = ComponentCandidate(
+        product_code="C48586675",
+        brand_name="XINGLIGHT(成兴光)",
+        model="XL-5050RGBW-2812B-HM",
+        name="5050幻彩雾状黑面",
+        package="SMD",
+    )
+    small_1615 = ComponentCandidate(
+        product_code="C41413180",
+        brand_name="XINGLIGHT(成兴光)",
+        model="XL-1615RGBC-2812B-S",
+        package="SMD-4P,1.6x1.5mm",
+    )
+    assert matches_excluded_packages(generic_5050, ["5050"], excluded_stds) is True
+    assert matches_excluded_packages(small_1615, ["5050"], excluded_stds) is False
+
+
+def test_build_param_expression_compound_slash_units() -> None:
+    """验证含斜杠的复合工程单位（如 800Kbit/s、1.6Mbit/s）能按 normUnit 正确换算。"""
+    raw_params = [
+        {
+            "parameterName": "数据速率",
+            "parameterCode": "param_30448_n",
+            "parameterType": "param_detail",
+            "unitConversionList": [],
+            "normUnit": "bit/s",
+            "minNumAndMaxNum": "800000~1600000",
+        }
+    ]
+    expr = build_param_expression({"数据速率": ">=800Kbit/s"}, raw_params)
+    assert expr == "800000~1600000@param_30448_n#range"
