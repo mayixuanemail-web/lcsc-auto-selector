@@ -70,6 +70,7 @@ class LCSCSettings(BaseSettings):
     mcp_auth_token: str = Field(default="")
     mcp_public_url: str = Field(default="")
     mcp_allowed_hosts: str = Field(default="")
+    audit_log_file: str = Field(default="./logs/mcp_audit.jsonl")
 
     @property
     def mcp_allowed_host_list(self) -> list[str]:

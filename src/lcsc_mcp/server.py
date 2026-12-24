@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import re
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -29,6 +30,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from lcsc_mcp.audit import (
+    audit_tool,
+    configure_audit_log_path,
+    get_audit_log_path,
+    record_audit_event,
+    reset_request_context,
+    set_request_context,
+)
 from lcsc_mcp.client import LCSCClient
 from lcsc_mcp.config import LCSCSettings
 from lcsc_mcp.models import ComponentCandidate
@@ -52,6 +61,7 @@ client = LCSCClient()
 
 
 @mcp.tool()
+@audit_tool
 async def list_sample_coupons(
     brand_keyword: str | None = None,
     exclude_new_user: bool = True,
@@ -82,6 +92,7 @@ async def list_sample_coupons(
 
 
 @mcp.tool()
+@audit_tool
 async def get_catalog_parameters(
     keyword: str,
     catalog_id: int | None = None,
@@ -101,6 +112,7 @@ async def get_catalog_parameters(
 
 
 @mcp.tool()
+@audit_tool
 async def search_components(
     keyword: str,
     packages: list[str] | None = None,
@@ -145,6 +157,7 @@ async def search_components(
 
 
 @mcp.tool()
+@audit_tool
 def calculate_coupon_plan(
     candidates: list[dict[str, Any]],
     desired_qty: int = 1,
@@ -179,6 +192,7 @@ def calculate_coupon_plan(
 
 
 @mcp.tool()
+@audit_tool
 def plan_multi_brand_order(
     candidates: list[dict[str, Any]],
     target_total_qty: int = 50,
@@ -221,6 +235,7 @@ def plan_multi_brand_order(
 
 
 @mcp.tool()
+@audit_tool
 async def find_coupon_filler_bundle(
     product_code: str,
     desired_qty: int = 1,
@@ -241,6 +256,7 @@ async def find_coupon_filler_bundle(
 
 
 @mcp.tool()
+@audit_tool
 async def list_accounts(check_login: bool = False) -> dict[str, Any]:
     """列出所有已配置的立创商城账号、当前激活账号与登录态元数据。
 
@@ -251,6 +267,7 @@ async def list_accounts(check_login: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+@audit_tool
 def add_account(
     account_id: str,
     label: str = "",
@@ -274,12 +291,14 @@ def add_account(
 
 
 @mcp.tool()
+@audit_tool
 def switch_account(account_id: str) -> dict[str, Any]:
     """切换当前默认激活的立创商城账号（持久化保存，后续未显式指定 account 的领券与加购均作用于该账号）。"""
     return client.switch_account(account_id=account_id)
 
 
 @mcp.tool()
+@audit_tool
 def update_account(
     account_id: str,
     label: str | None = None,
@@ -294,6 +313,7 @@ def update_account(
 
 
 @mcp.tool()
+@audit_tool
 def remove_account(
     account_id: str,
     delete_browser_data: bool = False,
@@ -311,6 +331,7 @@ def remove_account(
 
 
 @mcp.tool()
+@audit_tool
 async def import_account_cookies(
     cookies_json: str = "",
     cookie_header: str = "",
@@ -341,6 +362,7 @@ async def import_account_cookies(
 
 
 @mcp.tool()
+@audit_tool
 async def check_browser_session(
     open_login_page: bool = False,
     wait_seconds: int = 0,
@@ -355,6 +377,7 @@ async def check_browser_session(
 
 
 @mcp.tool()
+@audit_tool
 async def claim_coupons(
     coupon_ids: list[str],
     account: str | None = None,
@@ -364,6 +387,7 @@ async def claim_coupons(
 
 
 @mcp.tool()
+@audit_tool
 async def add_to_cart(
     items: list[dict[str, Any]],
     account: str | None = None,
@@ -478,11 +502,115 @@ class _BearerOrQueryTokenMiddleware:
         await self.app(scope, receive, send)
 
 
+class _AuditHTTPMiddleware:
+    """纯 ASGI 流式安全审计中间件：记录 HTTP/OAuth/MCP 接入轨迹并将请求上下文注入 Tool 审计日志。"""
+
+    def __init__(self, app: Callable[..., Awaitable[Any]]) -> None:
+        self.app = app
+
+    @staticmethod
+    def _extract_client_ip(headers: dict[str, str], scope: dict[str, Any]) -> str:
+        cf_ip = headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip()
+        real_ip = headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+        client_info = scope.get("client")
+        if isinstance(client_info, (tuple, list)) and client_info:
+            return str(client_info[0])
+        return ""
+
+    @staticmethod
+    def _detect_auth_scheme(headers: dict[str, str], query_string: str) -> str:
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            return "bearer"
+        if headers.get("x-api-key"):
+            return "x-api-key"
+        qs = parse_qs(query_string)
+        if qs.get("token"):
+            return "query_token"
+        return "none"
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[..., Awaitable[Any]],
+        send: Callable[..., Awaitable[Any]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+        raw_qs = (scope.get("query_string") or b"").decode("latin-1")
+        qs = parse_qs(raw_qs)
+
+        method = str(scope.get("method") or "GET").upper()
+        path = str(scope.get("path") or "/")
+        client_ip = self._extract_client_ip(headers, scope)
+        user_agent = headers.get("user-agent", "")[:160]
+        auth_scheme = self._detect_auth_scheme(headers, raw_qs)
+        session_id = (
+            headers.get("mcp-session-id")
+            or (qs.get("session_id") or [""])[0]
+            or ""
+        ).strip()
+
+        req_ctx = {
+            "client_ip": client_ip,
+            "mcp_session_id": session_id,
+            "user_agent": user_agent,
+            "path": path,
+        }
+        ctx_token = set_request_context(req_ctx)
+        status_code = 500
+
+        async def _capture_send(message: dict[str, Any]) -> None:
+            nonlocal status_code, session_id
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status") or 200)
+                for hk, hv in message.get("headers") or []:
+                    if hk.decode("latin-1").lower() == "mcp-session-id":
+                        new_sid = hv.decode("latin-1").strip()
+                        if new_sid:
+                            session_id = new_sid
+                            req_ctx["mcp_session_id"] = new_sid
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _capture_send)
+        finally:
+            reset_request_context(ctx_token)
+            record_audit_event(
+                {
+                    "event": "http_request",
+                    "method": method,
+                    "path": path,
+                    "status_code": status_code,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "client_ip": client_ip,
+                    "auth_scheme": auth_scheme,
+                    "mcp_session_id": session_id,
+                    "user_agent": user_agent,
+                }
+            )
+
+
 def create_http_app(
     *,
     auth_token: str = "",
     public_url: str = "",
     oauth_state_file: Path | None = None,
+    audit_log_file: Path | str | None = None,
     allowed_hosts: list[str] | None = None,
     enable_streamable_http: bool = True,
     enable_sse: bool = True,
@@ -494,6 +622,9 @@ def create_http_app(
       完整兼容 Gemini、Claude 等要求标准 OAuth 发现与授权码流程的客户端，同时仍兼容静态 Bearer Token；
     - 当仅配置 `auth_token`（无 `public_url`）时，使用轻量 Bearer / X-API-Key / `?token=` 鉴权中间件。
     """
+    if audit_log_file is not None:
+        configure_audit_log_path(audit_log_file)
+
     if allowed_hosts:
         mcp.settings.transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
@@ -607,6 +738,7 @@ def create_http_app(
             "auth_mode": auth_mode,
             "multi_account_enabled": True,
             "account_count": len(client.account_manager.list_accounts()),
+            "audit_logging": get_audit_log_path() is not None,
             "endpoints": endpoints,
         }
         if use_oauth:
@@ -626,6 +758,7 @@ def create_http_app(
     )
     if auth_token and not use_oauth:
         app = _BearerOrQueryTokenMiddleware(app, token=auth_token)
+    app = _AuditHTTPMiddleware(app)
     return app
 
 
@@ -667,9 +800,15 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="仅限受信任内网：显式允许在非回环地址上不启用 Token 鉴权（不推荐）",
     )
+    parser.add_argument(
+        "--audit-log",
+        default=settings.audit_log_file,
+        help="结构化 JSONL 审计日志路径（默认 ./logs/mcp_audit.jsonl；设为空字符串禁用落盘）",
+    )
     args = parser.parse_args(argv)
 
     if args.transport == "stdio":
+        configure_audit_log_path(args.audit_log)
         mcp.run()
         return
 
@@ -680,9 +819,12 @@ def main(argv: list[str] | None = None) -> None:
             "LCSC_MCP_AUTH_TOKEN 设置访问令牌（避免暴露本机立创商城登录态）。"
         )
 
+    configure_audit_log_path(args.audit_log)
+
     app = create_http_app(
         auth_token=token,
         public_url=args.public_url,
+        audit_log_file=args.audit_log,
         allowed_hosts=settings.mcp_allowed_host_list or None,
         enable_streamable_http=args.transport in ("http", "streamable-http"),
         enable_sse=args.transport in ("http", "sse"),
